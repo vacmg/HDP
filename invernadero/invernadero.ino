@@ -1,7 +1,20 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.14 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.15 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.15 (correcciones 01-04 de docs/invernadero/README.md):
+//   - Las paradas y las ordenes de la valvula se atienden siempre, tambien
+//     durante la calibracion. Un toque de pulsador detiene la calibracion.
+//   - La sobrecorriente se vigila desde los 200 ms, tambien en la rampa.
+//     Los atascos se cuentan por objetivo; solo una persona rearma el fallo.
+//   - Busqueda de referencia: si la posicion es desconocida se cierra, se
+//     abre un instante para comprobar que hay consumo y se vuelve a cerrar.
+//     La posicion sigue siendo ESTIMADA: con una sola medida de corriente no
+//     se detecta que falte uno de los dos actuadores.
+//   - La valvula se marca como desconocida ANTES de moverse, se cierra al
+//     arrancar si no consta cerrada y tiene un limite de tiempo con agua
+//     independiente del RTC.
 //
 //   CAMBIOS v2.14:
 //   - Reapertura tras viento: si el viento cierra las puertas que estaban
@@ -111,6 +124,7 @@ Preferences prefs;
 String estadoValvulaTxt();
 String estadoPuertasTxt();
 void guardarConfig();
+void puertasParar();
 
 // ============================================================
 //   CONFIGURACIÓN PERSISTENTE
@@ -118,6 +132,7 @@ void guardarConfig();
 int onHora = 10, onMin = 0;
 int offHora = 11, offMin = 0;
 int duracionValvula    = 20;
+int maxRiegoMin        = 120;  // tiempo maximo seguido con la valvula sin cerrar
 int umbralHumedad      = 40;
 int histeresisHumedad  = 5;
 
@@ -136,6 +151,9 @@ float corrienteMinima = 0.3;
 float corrienteAtasco = 6.0;  // umbral conjunto, verificar con medicion real
 int   tiempoAtascoMs  = 500;
 int   reintentosAtasco = 2;
+// Duracion del recorrido completo medida al calibrar (0 = sin calibrar)
+int   recorridoAbrirMs  = 0;
+int   recorridoCerrarMs = 0;
 
 int aperturaTemporalSeg = 30;
 int manualOverrideSeg = 120;
@@ -173,6 +191,16 @@ enum EstadoValvula {
 EstadoValvula estadoValvula = VALV_DETENIDA_CERRADA;
 unsigned long inicioMovValvula = 0;
 const unsigned long DEAD_TIME_VALV = 500;
+unsigned long duracionMovValvulaMs = 0;   // fijada al energizar: la web no la altera en marcha
+
+// Ultimo dato guardado en NVS ("estV2"). Se graba DESCONOCIDA antes de mover.
+const int VALV_NVS_CERRADA = 0;
+const int VALV_NVS_ABIERTA = 1;
+const int VALV_NVS_DESCONOCIDA = 2;
+
+bool aguaActiva = false;          // la valvula no consta cerrada
+unsigned long aguaDesde = 0;
+bool riegoBloqueado = false;      // salto el limite de tiempo con agua
 
 enum EstadoPuertas {
   PT_CERRADAS,
@@ -180,7 +208,8 @@ enum EstadoPuertas {
   PT_ABRIENDO,
   PT_CERRANDO,
   PT_PAUSA_ANTES_MOVER,
-  PT_ERROR
+  PT_ESPERA_REFERENCIA,   // motor parado, falta comprobar la posicion
+  PT_ERROR                // bloqueado hasta que una persona ordene cerrar
 };
 EstadoPuertas estadoPuertas = PT_CERRADAS;
 EstadoPuertas movPendiente  = PT_CERRADAS;
@@ -189,19 +218,44 @@ const unsigned long DEAD_TIME_PUERT = 50;
 const unsigned long DEAD_TIME_INVERSION = 300;
 const unsigned long TIEMPO_FIN_CARRERA_MS = 300;
 const unsigned long TIMEOUT_SHT31_MS = 30000;
-unsigned long pausaPuertasMs = DEAD_TIME_PUERT;
+const unsigned long ARRANQUE_MOTOR_MS = 200;    // pico de arranque: no se evalua corriente
+const unsigned long MARCHA_MINIMA_MS = 100;     // consumo sostenido que se acepta como marcha
+const unsigned long ESPERA_CONSUMO_MS = 1000;   // tras la rampa, plazo para ver consumo
+const unsigned long RECORRIDO_MINIMO_MS = 1500; // 50 mm no se recorren en menos tiempo
 
-int reintentosRestantes = 0;
+// Busqueda de referencia: CERRANDO -> ESPERA -> SONDEO (abre) -> CONFIRMANDO (cierra)
+enum FaseReferencia { REF_NINGUNA, REF_CERRANDO, REF_ESPERA, REF_SONDEO, REF_CONFIRMANDO };
+FaseReferencia refFase = REF_NINGUNA;
+
+enum CausaPuertas {
+  CAUSA_NINGUNA, CAUSA_PARADA, CAUSA_ATASCO, CAUSA_SIN_CONSUMO,
+  CAUSA_AMBIGUA, CAUSA_TIEMPO, CAUSA_CALIBRACION
+};
+CausaPuertas causaPuertas = CAUSA_NINGUNA;
+
+// Atascos por objetivo. Solo se borran al alcanzarlo o por orden de una persona.
+int  fallosAbrir = 0, fallosCerrar = 0;
+bool retrocediendo = false;       // alejandose de un atasco
+bool desdeExtremo = false;        // el movimiento partio de un extremo conocido
+unsigned long esperadoMs = 0;     // duracion prevista del movimiento (0 = desconocida)
+unsigned long ultimoRecorridoMs = 0;
+
+// Ultimo sentido con tension, para respetar la pausa de inversion
+bool haMovidoPuertas = false, ultimoSentidoAbrir = false;
+unsigned long motorPuertasApagadoEn = 0;
+
 int pwmActualPuertas    = 0;
 
 unsigned long inicioCorrienteAlta = 0;
 unsigned long inicioCorrienteBaja = 0;
+unsigned long inicioCorrienteMarcha = 0;
 bool corrienteMovimientoDetectada = false; // requiere corriente real antes de aceptar fin de carrera
 
 // Pulsadores (pulsacion larga + toggle)
 unsigned long inicioPulsado1 = 0, inicioPulsado2 = 0;
 bool estadoP1Anterior = HIGH, estadoP2Anterior = HIGH;
 bool pulsador1Disparado = false, pulsador2Disparado = false;
+const unsigned long PULSADOR_PARADA_MS = 50;   // durante la calibracion basta un toque
 
 unsigned long cierreTemporalEn = 0;
 bool cierreTemporalPendiente = false;
@@ -256,6 +310,10 @@ float calibMax         = 0.0;
 double calibSuma       = 0.0;
 unsigned long calibN   = 0;
 unsigned long calibInicio = 0;
+bool calibEsperando = false;      // pausa entre fases, sin bloquear el loop
+unsigned long calibEsperaDesde = 0;
+const unsigned long CALIB_ESPERA_MS = 1000;
+unsigned long calibAbrirMs = 0;
 
 unsigned long ultimoCheckRiego   = 0;
 unsigned long ultimoCheckPuertas = 0;
@@ -289,7 +347,8 @@ int overrideRestaSeg(OverrideManual &o) {
 bool horaUtilizable(DateTime &now) {
   if (!rtcOK || !rtcHoraFiable) return false;
   now = rtc.now();
-  return now.year() >= 2024;
+  // Un DS3231 desconectado devuelve campos fuera de rango
+  return now.year() >= 2024 && now.year() < 2100 && now.hour() < 24 && now.minute() < 60;
 }
 
 // Franja [on, off). Si on == off se considera DESACTIVADA (v2.12).
@@ -314,6 +373,13 @@ void sanearConfig() {
   if (histeresisTemp    >= umbralTemperatura)   histeresisTemp    = max(0, umbralTemperatura    - 1);
   if (histeresisHumedad >= umbralHumedad)       histeresisHumedad = max(0, umbralHumedad       - 1);
 
+  // Tiempos de puertas coherentes: la rampa y la proteccion de atasco tienen
+  // que caber en la mitad del tiempo maximo de movimiento.
+  if (tiempoRecorrido + margenSeguridad < 3) tiempoRecorrido = 3 - margenSeguridad;
+  int mitadMs = (tiempoRecorrido + margenSeguridad) * 500;
+  rampaMs = clampi(rampaMs, 0, mitadMs);
+  tiempoAtascoMs = clampi(tiempoAtascoMs, 100, mitadMs - (int)ARRANQUE_MOTOR_MS);
+
   // Con dos actuadores en paralelo se mide la corriente total.
   corrienteMinima = clampf(corrienteMinima, 0.05, 5.0);
   corrienteAtasco = clampf(corrienteAtasco, 1.0, 30.0);
@@ -329,6 +395,7 @@ void cargarConfig() {
   offHora             = prefs.getInt("offH", 11);
   offMin              = prefs.getInt("offM", 0);
   duracionValvula     = prefs.getInt("durV", 20);
+  maxRiegoMin         = clampi(prefs.getInt("maxR", 120), 1, 720);
   umbralHumedad       = prefs.getInt("uHum", 40);
   histeresisHumedad   = prefs.getInt("hHum", 5);
 
@@ -347,6 +414,8 @@ void cargarConfig() {
   corrienteAtasco     = prefs.getFloat("cAtas", 6.0);
   tiempoAtascoMs      = prefs.getInt("tAtas", 500);
   reintentosAtasco    = prefs.getInt("rAtas", 2);
+  recorridoAbrirMs    = prefs.getInt("recAbr", 0);
+  recorridoCerrarMs   = prefs.getInt("recCer", 0);
 
   aperturaTemporalSeg = prefs.getInt("aTemp", 30);
   manualOverrideSeg   = prefs.getInt("mOver", 120);
@@ -368,8 +437,11 @@ void cargarConfig() {
   pOffHora          = prefs.getInt("pOffH", 18);
   pOffMin           = prefs.getInt("pOffM", 0);
 
-  int est = prefs.getInt("estV", 0);
-  estadoValvula = (est == 1) ? VALV_DETENIDA_ABIERTA : VALV_DETENIDA_CERRADA;
+  // "estV" (hasta v2.14) podia decir "cerrada" tras una apertura interrumpida:
+  // no se migra. Sin "estV2" la posicion es desconocida y setup() cierra.
+  int est = prefs.getInt("estV2", VALV_NVS_DESCONOCIDA);
+  estadoValvula = (est == VALV_NVS_CERRADA) ? VALV_DETENIDA_CERRADA :
+                  (est == VALV_NVS_ABIERTA) ? VALV_DETENIDA_ABIERTA : VALV_DETENIDA_INDEFINIDA;
   prefs.end();
 
   // Migrar solo los antiguos valores de fabrica de v2.12 (20 + 5 s).
@@ -396,6 +468,7 @@ void guardarConfig() {
   prefs.putInt("offH", offHora);
   prefs.putInt("offM", offMin);
   prefs.putInt("durV", duracionValvula);
+  prefs.putInt("maxR", maxRiegoMin);
   prefs.putInt("uHum", umbralHumedad);
   prefs.putInt("hHum", histeresisHumedad);
 
@@ -414,6 +487,8 @@ void guardarConfig() {
   prefs.putFloat("cAtas", corrienteAtasco);
   prefs.putInt("tAtas", tiempoAtascoMs);
   prefs.putInt("rAtas", reintentosAtasco);
+  prefs.putInt("recAbr", recorridoAbrirMs);
+  prefs.putInt("recCer", recorridoCerrarMs);
 
   prefs.putInt("aTemp", aperturaTemporalSeg);
   prefs.putInt("mOver", manualOverrideSeg);
@@ -437,10 +512,12 @@ void guardarConfig() {
   prefs.end();
 }
 
-void guardarEstadoValvula(bool abierta) {
-  prefs.begin("config", false);
-  prefs.putInt("estV", abierta ? 1 : 0);
+bool guardarEstadoValvula(int est) {
+  if (!prefs.begin("config", false)) return false;
+  bool ok = prefs.putInt("estV2", est) > 0;
   prefs.end();
+  if (!ok) Serial.println("ERROR: no se pudo guardar el estado de la valvula");
+  return ok;
 }
 
 // ============================================================
@@ -486,51 +563,91 @@ float leerCorriente(int pin) {
 // ============================================================
 //   VÁLVULA DE RIEGO
 // ============================================================
-void solicitarAbrirValvula() {
+bool valvulaCerrando() {
+  return estadoValvula == VALV_CERRANDO || estadoValvula == VALV_PAUSA_ANTES_CERRAR;
+}
+
+// Devuelve false si no se puede dejar constancia del movimiento: sin ella, un
+// corte de luz haria creer que la valvula sigue cerrada.
+bool solicitarAbrirValvula() {
   if (estadoValvula == VALV_ABRIENDO || estadoValvula == VALV_DETENIDA_ABIERTA ||
-      estadoValvula == VALV_PAUSA_ANTES_ABRIR) return;
+      estadoValvula == VALV_PAUSA_ANTES_ABRIR) return true;
+  if (!guardarEstadoValvula(VALV_NVS_DESCONOCIDA)) return false;
   digitalWrite(MOSFET_ABRIR, LOW);
   digitalWrite(MOSFET_CERRAR, LOW);
   estadoValvula = VALV_PAUSA_ANTES_ABRIR;
   inicioMovValvula = millis();
+  if (!aguaActiva) {
+    aguaActiva = true;
+    aguaDesde = millis();
+  }
+  return true;
 }
 
 void solicitarCerrarValvula() {
-  if (estadoValvula == VALV_CERRANDO || estadoValvula == VALV_DETENIDA_CERRADA ||
-      estadoValvula == VALV_PAUSA_ANTES_CERRAR) return;
+  if (valvulaCerrando() || estadoValvula == VALV_DETENIDA_CERRADA) return;
   digitalWrite(MOSFET_ABRIR, LOW);
   digitalWrite(MOSFET_CERRAR, LOW);
+  guardarEstadoValvula(VALV_NVS_DESCONOCIDA);   // aunque falle, cerrar es prioritario
   estadoValvula = VALV_PAUSA_ANTES_CERRAR;
   inicioMovValvula = millis();
 }
 
+// Orden de una persona: energiza el cierre aunque ya conste cerrada.
+void forzarCierreValvula() {
+  if (estadoValvula == VALV_DETENIDA_CERRADA) estadoValvula = VALV_DETENIDA_INDEFINIDA;
+  solicitarCerrarValvula();
+}
+
+// Detiene el motor de la valvula. NO corta el agua.
 void solicitarDetenerValvula() {
+  bool enMarcha = estadoValvula == VALV_ABRIENDO || estadoValvula == VALV_PAUSA_ANTES_ABRIR ||
+                  valvulaCerrando();
   digitalWrite(MOSFET_ABRIR, LOW);
   digitalWrite(MOSFET_CERRAR, LOW);
+  if (!enMarcha) return;
   estadoValvula = VALV_DETENIDA_INDEFINIDA;
+  aguaActiva = true;
+  aguaDesde = millis();   // se respeta la parada; el limite vuelve a contar desde aqui
+}
+
+// Limite de tiempo con agua. No depende del RTC ni del modo manual.
+void vigilarTiempoAgua() {
+  if (estadoValvula == VALV_DETENIDA_CERRADA) {
+    aguaActiva = false;
+    return;
+  }
+  if (valvulaCerrando() || !aguaActiva) return;
+  if (millis() - aguaDesde >= (unsigned long)maxRiegoMin * 60000UL) {
+    Serial.printf("[RIEGO] limite de %d min con agua: cerrando y bloqueando\n", maxRiegoMin);
+    riegoBloqueado = true;
+    ovRiego.flag = false;
+    solicitarCerrarValvula();
+  }
 }
 
 void actualizarValvula() {
   unsigned long t = millis() - inicioMovValvula;
   switch (estadoValvula) {
     case VALV_ABRIENDO:
-      if (t >= (unsigned long)duracionValvula * 1000) {
+      if (t >= duracionMovValvulaMs) {
         digitalWrite(MOSFET_ABRIR, LOW);
         estadoValvula = VALV_DETENIDA_ABIERTA;
-        guardarEstadoValvula(true);
+        guardarEstadoValvula(VALV_NVS_ABIERTA);
       }
       break;
     case VALV_CERRANDO:
-      if (t >= (unsigned long)duracionValvula * 1000) {
+      if (t >= duracionMovValvulaMs) {
         digitalWrite(MOSFET_CERRAR, LOW);
         estadoValvula = VALV_DETENIDA_CERRADA;
-        guardarEstadoValvula(false);
+        guardarEstadoValvula(VALV_NVS_CERRADA);
       }
       break;
     case VALV_PAUSA_ANTES_ABRIR:
       if (t >= DEAD_TIME_VALV) {
         digitalWrite(MOSFET_ABRIR, HIGH);
         estadoValvula = VALV_ABRIENDO;
+        duracionMovValvulaMs = (unsigned long)duracionValvula * 1000UL;
         inicioMovValvula = millis();
       }
       break;
@@ -538,6 +655,7 @@ void actualizarValvula() {
       if (t >= DEAD_TIME_VALV) {
         digitalWrite(MOSFET_CERRAR, HIGH);
         estadoValvula = VALV_CERRANDO;
+        duracionMovValvulaMs = (unsigned long)duracionValvula * 1000UL;
         inicioMovValvula = millis();
       }
       break;
@@ -548,8 +666,18 @@ void actualizarValvula() {
 void checkRiego() {
   if (overrideActivo(ovRiego)) return;
 
+  // Un cierre en curso se completa siempre antes de decidir otra cosa
+  if (valvulaCerrando()) return;
+  if (estadoValvula == VALV_DETENIDA_INDEFINIDA) {
+    solicitarCerrarValvula();
+    return;
+  }
+
   DateTime now;
-  if (!horaUtilizable(now)) return;   // sin hora fiable no se riega
+  if (!horaUtilizable(now)) {   // sin hora fiable no se riega
+    solicitarCerrarValvula();
+    return;
+  }
 
   int minActual = now.hour() * 60 + now.minute();
   bool dentro = enFranja(onHora, onMin, offHora, offMin, minActual);
@@ -557,9 +685,11 @@ void checkRiego() {
   bool abierta = (estadoValvula == VALV_DETENIDA_ABIERTA || estadoValvula == VALV_ABRIENDO);
 
   if (!dentro) {
+    riegoBloqueado = false;   // la siguiente franja empieza limpia
     solicitarCerrarValvula();
     return;
   }
+  if (riegoBloqueado) return;
   if (!abierta && humedadActual < (umbralHumedad - histeresisHumedad)) {
     solicitarAbrirValvula();
   } else if (abierta && humedadActual > (umbralHumedad + histeresisHumedad)) {
@@ -575,9 +705,58 @@ void puertasDetener() {
   ledcWrite(BTS_LPWM, 0);
   digitalWrite(BTS_REN, LOW);
   digitalWrite(BTS_LEN, LOW);
+  if (estadoPuertas == PT_ABRIENDO || estadoPuertas == PT_CERRANDO) {
+    haMovidoPuertas = true;
+    ultimoSentidoAbrir = (estadoPuertas == PT_ABRIENDO);
+    motorPuertasApagadoEn = millis();
+  }
+  pwmActualPuertas = 0;
   inicioCorrienteAlta = 0;
   inicioCorrienteBaja = 0;
+  inicioCorrienteMarcha = 0;
   corrienteMovimientoDetectada = false;
+}
+
+bool buscandoReferencia() { return refFase != REF_NINGUNA; }
+
+const char* causaPuertasTxt() {
+  switch (causaPuertas) {
+    case CAUSA_PARADA:      return "PARADAS por orden";
+    case CAUSA_ATASCO:      return "ERROR: atasco";
+    case CAUSA_SIN_CONSUMO: return "ERROR: motor sin consumo";
+    case CAUSA_AMBIGUA:     return "ERROR: posicion dudosa";
+    case CAUSA_TIEMPO:      return "ERROR: tiempo excedido";
+    case CAUSA_CALIBRACION: return "ERROR: calibracion interrumpida";
+    default:                return "ERROR: posicion desconocida";
+  }
+}
+
+// Corta el motor y bloquea las puertas. Ningun automatismo sale de PT_ERROR.
+void puertasFallo(CausaPuertas causa) {
+  puertasDetener();
+  estadoPuertas = PT_ERROR;
+  causaPuertas = causa;
+  refFase = REF_NINGUNA;
+  retrocediendo = false;
+  desdeExtremo = false;
+  Serial.printf("[PUERTAS] detenidas: %s\n", causaPuertasTxt());
+}
+
+// Parada pedida por una persona: cancela tambien secuencias y temporizadores.
+void puertasParar() {
+  calibrando = false;
+  calibEsperando = false;
+  cierreTemporalEn = 0;
+  cierreTemporalPendiente = false;
+  cerradaPorViento = false;
+  puertasFallo(CAUSA_PARADA);
+  activarOverrideMs(ovPuertas, (unsigned long)manualOverrideSeg * 1000UL);
+}
+
+// Solo por orden de una persona
+void puertasRearmar() {
+  fallosAbrir = 0;
+  fallosCerrar = 0;
 }
 
 bool puertasAbiertasOAbriendo() {
@@ -585,21 +764,50 @@ bool puertasAbiertasOAbriendo() {
          (estadoPuertas == PT_PAUSA_ANTES_MOVER && movPendiente == PT_ABRIENDO);
 }
 
+void puertasProgramar(bool abrir) {
+  puertasDetener();
+  movPendiente  = abrir ? PT_ABRIENDO : PT_CERRANDO;
+  estadoPuertas = PT_PAUSA_ANTES_MOVER;
+  inicioMovPuertas = millis();
+}
+
+// Deduce de donde parte el movimiento y cuanto deberia durar.
+// Cerrar sin conocer la posicion inicia la busqueda de referencia.
+// parado: tiempo que el motor llevaba atascado, que no cuenta como avance.
+void puertasPreparar(bool abrir, unsigned long parado) {
+  bool enExtremo = (estadoPuertas == PT_CERRADAS || estadoPuertas == PT_ABIERTAS);
+  bool moviendo  = (estadoPuertas == PT_ABRIENDO || estadoPuertas == PT_CERRANDO);
+  esperadoMs = 0;
+  if (enExtremo) {
+    // Al calibrar no se usa la medida anterior: puede haber cambiado el montaje
+    if (calibrando) esperadoMs = abrir ? 0 : calibAbrirMs;
+    else esperadoMs = abrir ? recorridoAbrirMs : recorridoCerrarMs;
+  } else if (moviendo && desdeExtremo) {
+    unsigned long avance = millis() - inicioMovPuertas;
+    esperadoMs = (avance > parado) ? avance - parado : 0;
+  } else if (!abrir) {
+    refFase = REF_CERRANDO;
+  }
+  desdeExtremo = enExtremo;
+}
+
 void puertasSolicitarMover(bool abrir) {
   EstadoPuertas destino       = abrir ? PT_ABIERTAS : PT_CERRADAS;
   EstadoPuertas moviendoHacia = abrir ? PT_ABRIENDO : PT_CERRANDO;
 
+  if (buscandoReferencia()) return;   // nada interrumpe la busqueda salvo parar
   if (estadoPuertas == destino) return;
   if (estadoPuertas == moviendoHacia) return;
   if (estadoPuertas == PT_PAUSA_ANTES_MOVER && movPendiente == moviendoHacia) return;
   if (estadoPuertas == PT_ERROR && abrir) return;
+  if (estadoPuertas == PT_PAUSA_ANTES_MOVER && desdeExtremo) {
+    estadoPuertas = destino;          // aun no habia salido del extremo
+    return;
+  }
 
-  bool invirtiendo = (estadoPuertas == PT_ABRIENDO || estadoPuertas == PT_CERRANDO);
-  puertasDetener();
-  pausaPuertasMs = invirtiendo ? DEAD_TIME_INVERSION : DEAD_TIME_PUERT;
-  movPendiente  = moviendoHacia;
-  estadoPuertas = PT_PAUSA_ANTES_MOVER;
-  inicioMovPuertas = millis();
+  puertasPreparar(abrir, 0);
+  retrocediendo = false;
+  puertasProgramar(abrir);
 }
 
 void puertasAbrir()  { puertasSolicitarMover(true); }
@@ -622,6 +830,7 @@ void moverMotorPuertas(bool abriendo) {
   pwmActualPuertas = 0;
   inicioCorrienteAlta = 0;
   inicioCorrienteBaja = 0;
+  inicioCorrienteMarcha = 0;
   corrienteMovimientoDetectada = false;
   ledcWrite(BTS_LPWM, 0);
   ledcWrite(BTS_RPWM, 0);
@@ -635,10 +844,58 @@ void moverMotorPuertas(bool abriendo) {
   inicioMovPuertas = millis();
 }
 
+void puertasEsperarReferencia() {
+  puertasDetener();
+  refFase = REF_ESPERA;
+  desdeExtremo = false;
+  estadoPuertas = PT_ESPERA_REFERENCIA;
+  Serial.println("[REF] cierre sin verificar: se comprobara con una apertura breve");
+}
+
+void puertasFinalizar(bool abiertas, unsigned long duracion) {
+  puertasDetener();
+  estadoPuertas = abiertas ? PT_ABIERTAS : PT_CERRADAS;
+  ultimoRecorridoMs = desdeExtremo ? duracion : 0;
+  refFase = REF_NINGUNA;
+  retrocediendo = false;
+  causaPuertas = CAUSA_NINGUNA;
+  if (abiertas) fallosAbrir = 0;
+  else fallosCerrar = 0;
+  Serial.printf("[PUERTAS] %s (posicion estimada, %.1f s)\n",
+                abiertas ? "ABIERTAS" : "CERRADAS", duracion / 1000.0f);
+}
+
+void puertasAtasco() {
+  bool abriendo = (estadoPuertas == PT_ABRIENDO);
+  int fallos = abriendo ? ++fallosAbrir : ++fallosCerrar;
+  Serial.printf("ATASCO/sobrecorriente: %.2f A (umbral %.2f A), fallo %d al %s\n",
+                corrienteActual, corrienteAtasco, fallos, abriendo ? "abrir" : "cerrar");
+  // Sin referencia, calibrando o ya retrocediendo no hay retroceso seguro
+  if (calibrando || buscandoReferencia() || retrocediendo || fallos > reintentosAtasco) {
+    puertasFallo(CAUSA_ATASCO);
+    return;
+  }
+  puertasPreparar(!abriendo, millis() - inicioCorrienteAlta);
+  retrocediendo = true;
+  puertasProgramar(!abriendo);
+}
+
 void actualizarPuertas() {
+  if (estadoPuertas == PT_ESPERA_REFERENCIA) {
+    // El sondeo abre un poco: exige haber medido el viento y que sea bajo
+    if (vientoInicializado && !vientoAlto) {
+      refFase = REF_SONDEO;
+      puertasProgramar(true);
+    }
+    return;
+  }
+
   if (estadoPuertas == PT_PAUSA_ANTES_MOVER) {
-    if (millis() - inicioMovPuertas >= pausaPuertasMs) {
-      moverMotorPuertas(movPendiente == PT_ABRIENDO);
+    bool abrir = (movPendiente == PT_ABRIENDO);
+    bool invierte = haMovidoPuertas && ultimoSentidoAbrir != abrir;
+    if (millis() - inicioMovPuertas >= DEAD_TIME_PUERT &&
+        (!invierte || millis() - motorPuertasApagadoEn >= DEAD_TIME_INVERSION)) {
+      moverMotorPuertas(abrir);
     }
     return;
   }
@@ -660,76 +917,92 @@ void actualizarPuertas() {
   int pinIS = (estadoPuertas == PT_ABRIENDO) ? PIN_R_IS : PIN_L_IS;
   corrienteActual = leerCorriente(pinIS);
 
-  // No evaluar corriente durante el arranque/rampa. Se exige haber
-  // observado corriente de marcha antes de interpretar una caida como
-  // final de carrera: ambos actuadores comparten el BTS7960 y su medida.
-  unsigned long guardCorrienteMs = (unsigned long)max(0, rampaMs) + 500UL;
-  bool corrienteEstable = transcurrido >= guardCorrienteMs;
+  bool abriendo = (estadoPuertas == PT_ABRIENDO);
+  unsigned long ahora = millis();
+  bool arrancado = transcurrido >= ARRANQUE_MOTOR_MS;
 
-  if (corrienteEstable && corrienteActual >= corrienteMinima) {
-    corrienteMovimientoDetectada = true;
+  // Consumo de marcha: hace falta sostenido para aceptar despues un final.
+  if (arrancado && corrienteActual >= corrienteMinima) {
+    if (inicioCorrienteMarcha == 0) inicioCorrienteMarcha = ahora;
+    else if (ahora - inicioCorrienteMarcha >= MARCHA_MINIMA_MS) corrienteMovimientoDetectada = true;
+  } else {
+    inicioCorrienteMarcha = 0;
   }
 
-  // Sobrecorriente: se evalua sobre la corriente TOTAL de ambos actuadores.
-  // cAtas es el umbral configurado para la corriente total; calibrarlo con la lectura real del modulo.
-  if (corrienteEstable && corrienteActual > corrienteAtasco) {
-    if (inicioCorrienteAlta == 0) inicioCorrienteAlta = millis();
-    else if (millis() - inicioCorrienteAlta >= (unsigned long)tiempoAtascoMs) {
-      bool eraAbriendo = (estadoPuertas == PT_ABRIENDO);
-      float corrienteFallo = corrienteActual;
-      puertasDetener();
-      Serial.printf("ATASCO/sobrecorriente: %.2f A (umbral %.2f A)\n",
-                    corrienteFallo, corrienteAtasco);
-      if (reintentosRestantes > 0) {
-        reintentosRestantes--;
-        Serial.printf("Reintento en sentido contrario (%d restantes)\n", reintentosRestantes);
-        pausaPuertasMs = DEAD_TIME_INVERSION;
-        movPendiente = eraAbriendo ? PT_CERRANDO : PT_ABRIENDO;
-        estadoPuertas = PT_PAUSA_ANTES_MOVER;
-        inicioMovPuertas = millis();
-      } else {
-        estadoPuertas = PT_ERROR;
-      }
+  // Sobrecorriente TOTAL de ambos actuadores, tambien durante la rampa.
+  if (arrancado && corrienteActual > corrienteAtasco) {
+    if (inicioCorrienteAlta == 0) inicioCorrienteAlta = ahora;
+    else if (ahora - inicioCorrienteAlta >= (unsigned long)tiempoAtascoMs) {
+      puertasAtasco();
       return;
     }
   } else {
     inicioCorrienteAlta = 0;
   }
 
-  // Final de recorrido conjunto: si un actuador llega antes, el otro
-  // sigue consumiendo. La caida por debajo de cMin solo se acepta tras
-  // haber detectado corriente de marcha y mantenerse 300 ms.
-  if (corrienteEstable && corrienteMovimientoDetectada && corrienteActual < corrienteMinima) {
+  // La ausencia de consumo solo se interpreta con el PWM ya estable.
+  unsigned long estableMs = (unsigned long)max(0, rampaMs) + 500UL;
+  bool estable = transcurrido >= estableMs;
+
+  if (estable && corrienteMovimientoDetectada && corrienteActual < corrienteMinima) {
     if (inicioCorrienteBaja == 0) {
-      inicioCorrienteBaja = millis();
-    } else if (millis() - inicioCorrienteBaja >= TIEMPO_FIN_CARRERA_MS) {
-      bool eraAbriendo = (estadoPuertas == PT_ABRIENDO);
-      float corrienteFin = corrienteActual;
-      float segundos = transcurrido / 1000.0f;
-      puertasDetener();
-      estadoPuertas = eraAbriendo ? PT_ABIERTAS : PT_CERRADAS;
-      reintentosRestantes = reintentosAtasco;
-      Serial.printf("Final de carrera conjunto confirmado: puertas %s (%.2f A, %.1f s)\n",
-                    eraAbriendo ? "ABIERTAS" : "CERRADAS",
-                    corrienteFin, segundos);
-      return;
+      inicioCorrienteBaja = ahora;
+    } else if (ahora - inicioCorrienteBaja >= TIEMPO_FIN_CARRERA_MS) {
+      unsigned long duracion = inicioCorrienteBaja - inicioMovPuertas;
+      if (abriendo) {
+        // Demasiado pronto: perdida de senal, o la posicion no era la supuesta
+        unsigned long minimo = (esperadoMs > 0) ? esperadoMs * 6 / 10 :
+                               (desdeExtremo ? RECORRIDO_MINIMO_MS : 0);
+        if (refFase == REF_SONDEO || duracion < minimo) puertasFallo(CAUSA_AMBIGUA);
+        else puertasFinalizar(true, duracion);
+        return;
+      }
+      // Un cierre solo se acepta si dura lo previsto. Si no, se comprueba.
+      bool dudoso = esperadoMs == 0 || duracion < esperadoMs * 3 / 4 ||
+                    duracion > max(esperadoMs * 3 / 2, estableMs + 300UL);
+      if (refFase == REF_CONFIRMANDO) {
+        if (duracion < esperadoMs * 3 / 4) { puertasFallo(CAUSA_AMBIGUA); return; }
+      } else if (refFase == REF_CERRANDO || dudoso) {
+        puertasEsperarReferencia();
+        return;
+      }
+      // Se mantiene la orden hasta completar el tiempo previsto: en el extremo
+      // no circula corriente, y si se perdio la medida se acaba de cerrar.
+      if (transcurrido >= esperadoMs * 11 / 10 ||
+          (refFase == REF_NINGUNA && transcurrido >= tiempoMax)) {
+        puertasFinalizar(false, duracion);
+        return;
+      }
     }
   } else {
     inicioCorrienteBaja = 0;
   }
 
-  // El timeout NO confirma que se haya alcanzado el extremo. Puede haber
-  // un sensor de corriente defectuoso, un atasco o un problema mecanico.
-  if (transcurrido >= tiempoMax) {
-    bool eraAbriendo = (estadoPuertas == PT_ABRIENDO);
-    float corrienteTimeout = corrienteActual;
-    puertasDetener();
-    estadoPuertas = PT_ERROR;
-    reintentosRestantes = 0;
-    Serial.printf("ERROR: timeout %s tras %.1f s; final de carrera no confirmado (%.2f A).\n",
-                  eraAbriendo ? "abriendo" : "cerrando",
-                  transcurrido / 1000.0f, corrienteTimeout);
+  if (transcurrido >= estableMs + ESPERA_CONSUMO_MS) {
+    if (!corrienteMovimientoDetectada) {
+      // Puede estar ya en el extremo o no haber motor/sensor: cero amperios
+      // no prueba nada por si solo, asi que el cierre se comprueba.
+      if (abriendo || refFase == REF_CONFIRMANDO) puertasFallo(CAUSA_SIN_CONSUMO);
+      else puertasEsperarReferencia();
+      return;
+    }
+    if (refFase == REF_SONDEO) {
+      esperadoMs = transcurrido;
+      refFase = REF_CONFIRMANDO;
+      puertasProgramar(false);
+      return;
+    }
   }
+
+  // Si deshacer el sondeo cuesta mucho mas que el sondeo, no estaba cerrada.
+  // Esta fase tiene su propio plazo, ligado a la duracion del sondeo.
+  if (refFase == REF_CONFIRMANDO) {
+    if (transcurrido >= 2 * esperadoMs + 1000UL) puertasFallo(CAUSA_AMBIGUA);
+    return;
+  }
+
+  // El timeout NO confirma que se haya alcanzado el extremo.
+  if (transcurrido >= tiempoMax) puertasFallo(CAUSA_TIEMPO);
 }
 
 // Indica si ahora mismo estamos dentro de la franja de ventilacion de puertas.
@@ -749,7 +1022,15 @@ void actualizarEstadoViento() {
 void aplicarProteccionViento() {
   // Se llama en cada vuelta del loop para que una lectura nueva de viento
   // no espere al intervalo periodico de automatismos de puertas.
-  if (vientoAlto && estadoPuertas != PT_ERROR && puertasAbiertasOAbriendo()) {
+  if (!vientoAlto) return;
+  if (refFase == REF_SONDEO) {
+    refFase = REF_CERRANDO;       // volver a cerrar y esperar a que amaine
+    puertasProgramar(false);
+    return;
+  }
+  // El retroceso tras un atasco termina primero: libera lo que obstruye
+  if (buscandoReferencia() || retrocediendo) return;
+  if (estadoPuertas != PT_ERROR && puertasAbiertasOAbriendo()) {
     Serial.println("[SEGURIDAD] viento fuerte: orden inmediata de cierre");
     cerradaPorViento = true;
     puertasCerrar();
@@ -762,6 +1043,7 @@ void checkPuertas() {
 
   if (calibrando) return;
   if (estadoPuertas == PT_ERROR) return;
+  if (buscandoReferencia() || retrocediendo) return;
 
   bool abierta = puertasAbiertasOAbriendo();
 
@@ -834,12 +1116,18 @@ void checkPuertas() {
 //       * ABIERTAS/ABRIENDO -> cerrar
 //       * ERROR (v2.12)     -> cierre de recuperacion (autohoming)
 //       * otro estado       -> ignorar
+//   - Calibrando: un toque (50 ms) detiene las puertas.
 //   - Activa override manual de PUERTAS.
 //   - Viento: bloquea solo apertura, no cierre.
 // ============================================================
 void pulsarAccion(const char* nombre) {
   int overrideSeg = max(manualOverrideSeg, aperturaTemporalSeg + 10);
   unsigned long overrideMs = (unsigned long)overrideSeg * 1000UL;
+
+  if (buscandoReferencia()) {
+    Serial.printf("Pulsador %s ignorado: buscando referencia\n", nombre);
+    return;
+  }
 
   if (estadoPuertas == PT_CERRADAS) {
     if (vientoAlto) {
@@ -859,7 +1147,7 @@ void pulsarAccion(const char* nombre) {
     puertasCerrar();
   } else if (estadoPuertas == PT_ERROR) {
     // Recuperacion: cerrar es el unico movimiento permitido desde ERROR
-    reintentosRestantes = 0;
+    puertasRearmar();
     cierreTemporalEn = 0;
     cierreTemporalPendiente = false;
     activarOverrideMs(ovPuertas, overrideMs);
@@ -871,9 +1159,15 @@ void pulsarAccion(const char* nombre) {
   }
 }
 
-void checkPulsadores() {
-  if (calibrando) return;
+void pulsadorPararCalibracion() {
+  // Se anulan ambos: seguir pulsando no debe lanzar la recuperacion a los 5 s
+  pulsador1Disparado = true;
+  pulsador2Disparado = true;
+  Serial.println("Pulsador -> calibracion detenida");
+  puertasParar();
+}
 
+void checkPulsadores() {
   unsigned long ahora = millis();
 
   // ---- Pulsador EXTERIOR ----
@@ -882,6 +1176,8 @@ void checkPulsadores() {
     if (estadoP1Anterior == HIGH) {
       inicioPulsado1 = ahora;
       pulsador1Disparado = false;
+    } else if (calibrando) {
+      if (!pulsador1Disparado && (ahora - inicioPulsado1) >= PULSADOR_PARADA_MS) pulsadorPararCalibracion();
     } else if (!pulsador1Disparado &&
                (ahora - inicioPulsado1) >= PULSADOR_LARGO_MS) {
       pulsador1Disparado = true;
@@ -899,6 +1195,8 @@ void checkPulsadores() {
     if (estadoP2Anterior == HIGH) {
       inicioPulsado2 = ahora;
       pulsador2Disparado = false;
+    } else if (calibrando) {
+      if (!pulsador2Disparado && (ahora - inicioPulsado2) >= PULSADOR_PARADA_MS) pulsadorPararCalibracion();
     } else if (!pulsador2Disparado &&
                (ahora - inicioPulsado2) >= PULSADOR_LARGO_MS) {
       pulsador2Disparado = true;
@@ -951,8 +1249,10 @@ void calibIniciar() {
   Serial.println("[CALIB] ASEGURATE DE QUE EL RECORRIDO ESTA DESPEJADO");
   calibrando = true;
   calibFase = 0;
+  calibEsperando = false;
+  calibAbrirMs = 0;
   calibReiniciarStats();
-  reintentosRestantes = 0;
+  puertasRearmar();
   cierreTemporalPendiente = false;
   cierreTemporalEn = 0;
   activarOverrideMs(ovPuertas, 15UL * 60 * 1000);
@@ -962,9 +1262,8 @@ void calibIniciar() {
 
 void calibTerminar(bool ok, const char* causa) {
   calibrando = false;
-  puertasDetener();
-  estadoPuertas = ok ? PT_CERRADAS : PT_ERROR;
-  reintentosRestantes = reintentosAtasco;
+  calibEsperando = false;
+  if (!ok && estadoPuertas != PT_ERROR) puertasFallo(CAUSA_CALIBRACION);
   cierreTemporalPendiente = false;
   cierreTemporalEn = 0;
   ovPuertas.flag = false;
@@ -972,6 +1271,18 @@ void calibTerminar(bool ok, const char* causa) {
   Serial.println("[CALIB] Con dos actuadores en paralelo, IS mide la corriente conjunta.");
   Serial.println("[CALIB] Ajusta cMin por debajo de la marcha de UN actuador (cuando el otro ya paro).");
   Serial.println("[CALIB] Ajusta cAtas por encima de la marcha normal conjunta y valida con carga.");
+}
+
+// Sirven para rechazar despues un final que llegue demasiado pronto.
+void calibGuardarRecorridos(unsigned long abrir, unsigned long cerrar) {
+  if (abrir == 0 || cerrar == 0 || abrir > 2 * cerrar || cerrar > 2 * abrir) {
+    Serial.println("[CALIB] Recorridos incoherentes: no se guardan");
+    return;
+  }
+  recorridoAbrirMs = (int)abrir;
+  recorridoCerrarMs = (int)cerrar;
+  guardarConfig();
+  Serial.printf("[CALIB] Recorrido completo: abrir %lu ms, cerrar %lu ms\n", abrir, cerrar);
 }
 
 void actualizarCalibracion() {
@@ -987,7 +1298,6 @@ void actualizarCalibracion() {
 
   if (vientoAlto) {
     calibTerminar(false, "viento fuerte durante calibracion");
-    reintentosRestantes = 0;
     puertasCerrar();
     return;
   }
@@ -1013,13 +1323,22 @@ void actualizarCalibracion() {
 
   if (estadoPuertas == PT_PAUSA_ANTES_MOVER) return;
 
+  if (calibEsperando) {
+    if (millis() - calibEsperaDesde < CALIB_ESPERA_MS) return;
+    calibEsperando = false;
+    if (calibFase == 1) puertasAbrir();
+    else puertasCerrar();
+    return;
+  }
+
   if (estadoPuertas == PT_ABIERTAS) {
     if (calibFase == 1) {
       calibImprimirFase("ABRIENDO");
       calibReiniciarStats();
+      calibAbrirMs = ultimoRecorridoMs;
       calibFase = 2;
-      delay(1000);
-      puertasCerrar();
+      calibEsperando = true;
+      calibEsperaDesde = millis();
     } else if (calibFase == 0) {
       Serial.println("[CALIB] Puertas abiertas en fase inicial: cerrando primero");
       calibReiniciarStats();
@@ -1034,10 +1353,11 @@ void actualizarCalibracion() {
       else Serial.println("[CALIB] Ya estaba cerrada: fase inicial omitida");
       calibReiniciarStats();
       calibFase = 1;
-      delay(1000);
-      puertasAbrir();
+      calibEsperando = true;
+      calibEsperaDesde = millis();
     } else if (calibFase == 2) {
       calibImprimirFase("CERRANDO (final)");
+      calibGuardarRecorridos(calibAbrirMs, ultimoRecorridoMs);
       calibTerminar(true, "ciclo completo");
     }
     return;
@@ -1134,7 +1454,7 @@ input[type=number]{width:80px}
 <h2>🎛️ Control manual <small>(el riego y las puertas se pausan %MOVER% s tras cada orden sobre cada uno; el viento sigue protegiendo)</small></h2>
 <button onclick="cmd('abrirValvula')">💧 Abrir válvula</button>
 <button class="btn-red" onclick="cmd('cerrarValvula')">💧 Cerrar válvula</button>
-<button onclick="cmd('detenerValvula')">⏸️ Parar válvula</button>
+<button onclick="cmd('detenerValvula')">⏸️ Parar motor de válvula (no corta el agua)</button>
 <br><br>
 <button onclick="cmd('abrirPuertas')">🔼 Abrir puertas</button>
 <button class="btn-red" onclick="cmd('cerrarPuertas')">🔽 Cerrar puertas</button>
@@ -1165,6 +1485,8 @@ input[type=number]{width:80px}
 <div class="row">Umbral humedad (%): <input type="number" name="uHum" min="0" max="100" value="%UHUM%"></div>
 <div class="row">Histéresis humedad (%): <input type="number" name="hHum" min="0" max="20" value="%HHUM%"></div>
 <div class="row">Duración válvula (s): <input type="number" name="durV" min="1" max="120" value="%DURV%"></div>
+<div class="row">Máximo seguido con agua (min): <input type="number" name="maxR" min="1" max="720" value="%MAXR%"></div>
+<small>Al alcanzar este límite la válvula se cierra, también en modo manual o sin reloj, y el riego automático espera a la franja siguiente.</small>
 </div>
 
 <div class="card">
@@ -1213,7 +1535,8 @@ Requiere que la hora del RTC esté ajustada.</small>
 <small>Pulsación larga (5 s) para actuar:<br>
 &bull; Si las puertas están cerradas: abre y se cierra automáticamente tras el tiempo configurado.<br>
 &bull; Si están abiertas o abriéndose: cierra.<br>
-&bull; Si están en ERROR (atasco): intenta cerrar para recuperar la referencia.<br>
+&bull; Si están paradas o en ERROR: cierra para recuperar la referencia. Al terminar abren un instante y vuelven a cerrar.<br>
+&bull; Durante la calibración basta un toque para detenerlas.<br>
 El temporizador empieza a contar cuando la puerta termina de abrirse.</small>
 </div>
 
@@ -1282,8 +1605,12 @@ function actualizar(){
     document.getElementById('puertas').innerText = d.puertas;
     document.getElementById('corr').innerText = d.corriente + ' A';
     document.getElementById('franjaTxt').innerText = d.franja ? 'ventilación por horario ACTIVA' : '';
-    document.getElementById('aviso').innerText = d.horaOK ? '' :
-      '⚠️ Hora del RTC sin ajustar: riego y puertas por horario DESACTIVADOS hasta que la pongas en hora';
+    var a = '';
+    if (d.valvDesc) a += '⚠️ Válvula en posición desconocida: puede estar pasando agua. ';
+    if (d.riegoBloq) a += '⚠️ Riego automático bloqueado: se alcanzó el tiempo máximo con agua. ';
+    if (!d.horaOK) a += '⚠️ Hora del RTC sin ajustar: riego y puertas por horario DESACTIVADOS hasta que la pongas en hora';
+    if (!d.calib) a += '⚠️ Puertas sin calibrar: cada cierre se comprueba con una apertura breve. ';
+    document.getElementById('aviso').innerText = a;
     var m = '';
     if (d.manualRiego > 0) m += '⚠️ MANUAL RIEGO (' + d.manualRiego + 's) ';
     if (d.manualPuertas > 0) m += '⚠️ MANUAL PUERTAS (' + d.manualPuertas + 's) ';
@@ -1310,6 +1637,7 @@ actualizar();
   h.replace("%UHUM%", String(umbralHumedad));
   h.replace("%HHUM%", String(histeresisHumedad));
   h.replace("%DURV%", String(duracionValvula));
+  h.replace("%MAXR%", String(maxRiegoMin));
 
   h.replace("%UTEMP%",   String(umbralTemperatura));
   h.replace("%HTEMP%",   String(histeresisTemp));
@@ -1353,6 +1681,8 @@ void handleRoot() {
 }
 
 void handleConfig() {
+  int velAnterior = velocidadPuertas, rampaAnterior = rampaMs;
+
   if (server.hasArg("onH"))    onHora = clampi(server.arg("onH").toInt(), 0, 23);
   if (server.hasArg("onM"))    onMin = clampi(server.arg("onM").toInt(), 0, 59);
   if (server.hasArg("offH"))   offHora = clampi(server.arg("offH").toInt(), 0, 23);
@@ -1360,6 +1690,8 @@ void handleConfig() {
   if (server.hasArg("uHum"))   umbralHumedad = clampi(server.arg("uHum").toInt(), 0, 100);
   if (server.hasArg("hHum"))   histeresisHumedad = clampi(server.arg("hHum").toInt(), 0, 20);
   if (server.hasArg("durV"))   duracionValvula = clampi(server.arg("durV").toInt(), 1, 120);
+
+  if (server.hasArg("maxR"))   maxRiegoMin = clampi(server.arg("maxR").toInt(), 1, 720);
 
   if (server.hasArg("uTemp"))  umbralTemperatura = clampi(server.arg("uTemp").toInt(), 0, 50);
   if (server.hasArg("hTemp"))  histeresisTemp = clampi(server.arg("hTemp").toInt(), 0, 10);
@@ -1400,6 +1732,11 @@ void handleConfig() {
   if (server.hasArg("iWeb"))   intervaloWebRefresco = clampi(server.arg("iWeb").toInt(), 500, 10000);
 
   sanearConfig();
+  if (velocidadPuertas != velAnterior || rampaMs != rampaAnterior) {
+    // Los recorridos medidos ya no valen: hay que volver a calibrar
+    recorridoAbrirMs = 0;
+    recorridoCerrarMs = 0;
+  }
   guardarConfig();
 
   server.sendHeader("Location", "/");
@@ -1408,9 +1745,9 @@ void handleConfig() {
 
 String estadoValvulaTxt() {
   switch (estadoValvula) {
-    case VALV_DETENIDA_CERRADA: return "CERRADA";
+    case VALV_DETENIDA_CERRADA: return "CERRADA (estimada)";
     case VALV_DETENIDA_ABIERTA: return "ABIERTA";
-    case VALV_DETENIDA_INDEFINIDA: return "PARADA";
+    case VALV_DETENIDA_INDEFINIDA: return "DESCONOCIDA";
     case VALV_ABRIENDO:         return "ABRIENDO";
     case VALV_CERRANDO:         return "CERRANDO";
     case VALV_PAUSA_ANTES_ABRIR:
@@ -1420,13 +1757,17 @@ String estadoValvulaTxt() {
 }
 
 String estadoPuertasTxt() {
+  if (estadoPuertas == PT_ESPERA_REFERENCIA)
+    return (vientoAlto || !vientoInicializado) ? "SIN VERIFICAR (espera viento)" : "BUSCANDO REFERENCIA";
+  if (buscandoReferencia()) return "BUSCANDO REFERENCIA";
   switch (estadoPuertas) {
-    case PT_CERRADAS:  return "CERRADAS";
-    case PT_ABIERTAS:  return "ABIERTAS";
+    case PT_CERRADAS:  return "CERRADAS (estimada)";
+    case PT_ABIERTAS:  return "ABIERTAS (estimada)";
     case PT_ABRIENDO:  return "ABRIENDO";
     case PT_CERRANDO:  return "CERRANDO";
-    case PT_ERROR:     return "ERROR (atasco)";
+    case PT_ERROR:     return causaPuertasTxt();
     case PT_PAUSA_ANTES_MOVER: return "CAMBIANDO";
+    default: break;
   }
   return "?";
 }
@@ -1437,7 +1778,7 @@ void handleDatos() {
   if (rtcOK) {
     DateTime now = rtc.now();
     if (now.year() >= 2024) {
-      sprintf(hora, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
+      snprintf(hora, sizeof(hora), "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
       horaOK = rtcHoraFiable;
     } else {
       strcpy(hora, "--:--:--");
@@ -1464,6 +1805,9 @@ void handleDatos() {
   json += "\"tempF\":" + String(temperaturaFiltrada, 1) + ",";
   json += "\"humAmb\":" + String(humedadAmbiente, 0) + ",";
   json += "\"valvula\":\"" + estadoValvulaTxt() + "\",";
+  json += "\"calib\":" + String(recorridoCerrarMs > 0 ? "true" : "false") + ",";
+  json += "\"valvDesc\":" + String(estadoValvula == VALV_DETENIDA_INDEFINIDA ? "true" : "false") + ",";
+  json += "\"riegoBloq\":" + String(riegoBloqueado ? "true" : "false") + ",";
   json += "\"puertas\":\"" + estadoPuertasTxt() + "\",";
   json += "\"corriente\":" + String(corrienteActual, 2) + ",";
   json += "\"franja\":" + String(franjaPuertasActiva() ? "true" : "false") + ",";
@@ -1475,42 +1819,45 @@ void handleDatos() {
 }
 
 void handleManual() {
-  if (calibrando) {
-    server.send(409, "text/plain", "Calibracion en curso: orden ignorada");
-    return;
-  }
   unsigned long ovMs = (unsigned long)manualOverrideSeg * 1000UL;
   String accion = server.arg("accion");
-  if (accion == "abrirValvula")        { solicitarAbrirValvula();   activarOverrideMs(ovRiego, ovMs); }
-  else if (accion == "cerrarValvula")  { solicitarCerrarValvula();  activarOverrideMs(ovRiego, ovMs); }
+  // Las paradas van primero y no dependen de ningun modo ni estado.
+  if (accion == "detenerPuertas")      { puertasParar(); }
   else if (accion == "detenerValvula") { solicitarDetenerValvula(); activarOverrideMs(ovRiego, ovMs); }
-  else if (accion == "abrirPuertas") {
-    if (estadoPuertas == PT_ERROR) {
+  // La valvula es independiente de la calibracion de las puertas.
+  else if (accion == "cerrarValvula")  { forzarCierreValvula(); activarOverrideMs(ovRiego, ovMs); }
+  else if (accion == "abrirValvula") {
+    riegoBloqueado = false;
+    if (valvulaCerrando() || estadoValvula == VALV_DETENIDA_INDEFINIDA) aguaActiva = false;  // nuevo plazo
+    if (!solicitarAbrirValvula()) {
+      server.send(500, "text/plain", "No se pudo guardar el estado de la valvula: apertura cancelada");
+      return;
+    }
+    activarOverrideMs(ovRiego, ovMs);
+  }
+  else if (accion == "abrirPuertas" || accion == "cerrarPuertas") {
+    bool abrir = (accion == "abrirPuertas");
+    if (calibrando) {
+      server.send(409, "text/plain", "Calibracion en curso: pulsa 'Parar puertas' para cancelarla");
+      return;
+    }
+    if (abrir && buscandoReferencia()) {
+      server.send(409, "text/plain", "Buscando la referencia de cierre: espera o pulsa 'Parar puertas'");
+      return;
+    }
+    if (abrir && estadoPuertas == PT_ERROR) {
       server.send(409, "text/plain", "Posicion desconocida: pulsa primero 'Cerrar puertas'");
       return;
     }
-    if (vientoAlto) {
+    if (abrir && vientoAlto) {
       server.send(409, "text/plain", "Viento fuerte: apertura bloqueada");
       return;
     }
-    reintentosRestantes = reintentosAtasco;
+    puertasRearmar();
     cierreTemporalEn = 0;
     cierreTemporalPendiente = false;
-    puertasAbrir();
-    activarOverrideMs(ovPuertas, ovMs);
-  }
-  else if (accion == "cerrarPuertas")  {
-    reintentosRestantes = reintentosAtasco;
-    cierreTemporalEn = 0;
-    cierreTemporalPendiente = false;
-    puertasCerrar();
-    activarOverrideMs(ovPuertas, ovMs);
-  }
-  else if (accion == "detenerPuertas") {
-    puertasDetener();
-    estadoPuertas = PT_ERROR;
-    cierreTemporalEn = 0;
-    cierreTemporalPendiente = false;
+    if (abrir) puertasAbrir();
+    else puertasCerrar();
     activarOverrideMs(ovPuertas, ovMs);
   }
   else {
@@ -1526,7 +1873,7 @@ void handleManual() {
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.14 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.15 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
@@ -1587,7 +1934,11 @@ void setup() {
   }
 
   cargarConfig();
-  reintentosRestantes = reintentosAtasco;
+  // Si la valvula no consta cerrada, se cierra sin esperar al RTC ni a la web.
+  if (estadoValvula != VALV_DETENIDA_CERRADA) {
+    Serial.println("Valvula sin cierre confirmado: cerrando");
+    solicitarCerrarValvula();
+  }
 
   // Tras un reinicio la posicion fisica de las puertas es desconocida:
   // arrancamos en PT_ERROR y al final del setup se lanza un cierre
@@ -1606,8 +1957,7 @@ void setup() {
   server.on("/ponerHora", HTTP_POST, handlePonerHora);
   server.begin();
 
-  // Autohoming: cerrar es el unico movimiento permitido desde PT_ERROR.
-  reintentosRestantes = 0;
+  // Autohoming: busca la referencia. Cerrar es lo unico permitido desde PT_ERROR.
   puertasCerrar();
   Serial.println("Sistema listo - cerrando puertas (autohoming)");
 }
@@ -1620,6 +1970,7 @@ void loop() {
 
   server.handleClient();
   actualizarValvula();
+  vigilarTiempoAgua();
   actualizarPuertas();
   actualizarCalibracion();
   aplicarProteccionViento();
