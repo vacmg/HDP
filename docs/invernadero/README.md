@@ -12,24 +12,35 @@
 
 Estas prioridades reflejan el posible impacto y la facilidad con que se alcanza cada estado. No se estimó la probabilidad de accidentes. El impacto físico depende de la instalación.
 
-## Estado de las correcciones · v2.15
+## Estado de las correcciones · v2.16
 
-Los hallazgos **01–04 están corregidos en el firmware** y probados en simulación, **pendientes de validar en el montaje real**. El resto del informe describe la v2.14 (commit `39c0890`) y sus números de línea corresponden a esa versión. Los hallazgos 05–13 siguen abiertos, salvo tres partes que afectaban a los cuatro primeros: la pausa de 300 ms al invertir (07), la duración de válvula editada en marcha (12) y el búfer de la hora (06).
+Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Están probados en simulación y **pendientes de validar en el montaje real**. El resto del informe describe la v2.14 (commit `39c0890`) y sus números de línea corresponden a esa versión.
 
-| Hallazgo | Comportamiento en v2.15 |
+| Hallazgo | Comportamiento actual |
 |---|---|
 | 01 | Parar puertas o válvula funciona siempre. La válvula es independiente de la calibración. Un toque de pulsador detiene la calibración. Tras parar, solo «Cerrar puertas», una pulsación larga o una nueva calibración reanudan el movimiento. |
 | 02 | La sobrecorriente se vigila desde los 200 ms, también en la rampa: 700 ms con los valores iniciales, frente a 1400 ms. Los atascos se cuentan por objetivo y, agotados los reintentos, el bloqueo dura hasta la orden de una persona o un reinicio. |
 | 03 | Con posición desconocida se cierra, se abre unos 2 s para comprobar que hay consumo y se vuelve a cerrar. Un cierre que no dura lo previsto se comprueba igual. Con viento alto, la apertura breve espera. |
 | 04 | La posición se guarda como desconocida antes de mover la válvula. Al arrancar se cierra si no consta cerrada. Sin hora fiable, el riego se cierra al vencer el modo manual. Hay un máximo seguido con agua, 120 min de fábrica, configurable en la web. |
+| 05 | El riego automático exige una lectura de suelo reciente y dentro de lo calibrado. Si deja de haberla, cierra. Se rechazan umbrales inalcanzables y calibraciones sin margen. |
+| 06 | Ya no se graba la hora de compilación. El ajuste web se relee antes de darlo por bueno y cada minuto se comprueba que el reloj avanza. |
+| 07 | Corregido en la v2.15: toda inversión respeta 300 ms desde que se cortó el motor. |
+| 08 | El viento se mide cada segundo. Tres segundos seguidos sobre el máximo cierran con cualquier suavizado, y 100 es ahora realmente el más lento. Sin medida no se abre. |
+| 09 | La web corre en otra tarea y envía las respuestas sin retener el control. No se admite configuración con las puertas en movimiento. El panel muestra el mayor hueco entre controles con el motor en marcha. |
+| 10 | Usuario y clave en toda la web, claves en `credenciales.h` fuera del repositorio y una cabecera propia en las órdenes para rechazar las de otras páginas. |
+| 11 | La reapertura tras viento se olvida al enfriar o con una orden manual. |
+| 12 | Configuración validada completa y guardada en un solo bloque, con la anterior intacta si algo falla. 20 + 5 s se respeta. Sin PWM no hay movimiento. |
+| 13 | El panel marca los datos caducados y la falta de conexión, y muestra los valores filtrados y la última maniobra con su hora y causa. |
 
-**Límites que el software no resuelve.** Con una sola medida de corriente no se detecta que falte uno de los dos actuadores, y ninguna señal confirma que el agua esté cortada. Hacen falta finales de carrera por hoja y un sensor de caudal o posición. Por eso la web indica «estimada». El límite de 200 ms y los umbrales de corriente deben contrastarse con medidas reales. Un reinicio del ESP32 borra el recuento de atascos y el bloqueo por tiempo máximo de riego.
+**Límites que el software no resuelve.** Con una sola medida de corriente no se detecta que falte uno de los dos actuadores, y ninguna señal confirma que el agua esté cortada. Hacen falta finales de carrera por hoja y un sensor de caudal o posición. Por eso la web indica «estimada». Un anemómetro desconectado se ve igual que la calma: el panel solo avisa tras 12 h sin girar. Con el suelo seco calibrado cerca de 4095 no se detecta un cable cortado. La clave web viaja por HTTP, protegida solo por el cifrado WiFi. No hay un corte de motor independiente del ESP32. El límite de 200 ms y los umbrales de corriente deben contrastarse con medidas reales. Un reinicio del ESP32 borra el recuento de atascos y el bloqueo por tiempo máximo de riego.
 
 **Pruebas.** Requieren Python 3 y g++, sin placa ni red.
 
 ```bash
 python3 docs/invernadero/probar_invernadero.py
 ```
+
+**Antes de compilar,** copiar `invernadero/credenciales.ejemplo.h` como `credenciales.h` y poner claves nuevas. La clave WiFi anterior quedó en el historial del repositorio y no debe reutilizarse. Al cargar la v2.16 habrá que reconectar los dispositivos.
 
 **Primera puesta en marcha, con el recorrido despejado y el agua vigilada:**
 
@@ -39,6 +50,9 @@ python3 docs/invernadero/probar_invernadero.py
 4. Simular un atasco con un obstáculo blando, nunca con personas, y medir el tiempo hasta el corte.
 5. Cortar la alimentación con la válvula a medio abrir y comprobar que cierra al volver.
 6. Revisar «Máximo seguido con agua» si la franja de riego supera los 120 min.
+7. Comprobar la hora y ajustarla. Una hora provisional grabada por la v2.14 puede seguir pareciendo válida.
+8. Girar el anemómetro y ver que cambia el viento. Desconectar la sonda de suelo y ver si el panel lo detecta.
+9. Con las puertas en marcha y varios móviles conectados, anotar el «ciclo máx.» del panel: debe quedar muy por debajo del tiempo de atasco (500 ms de fábrica).
 
 ## Alcance y evidencia
 
