@@ -316,7 +316,8 @@ int main(int argc,char** argv){
     } else if(caso=="04_sin_reloj"){
         arrancarCerradas(); corre(25); rtcOK=false;
         web("abrirValvula"); corre(30); COMPRUEBA(agua==1);
-        corre(120); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
+        corre(140);  // la pausa manual cuenta tras los 20 s de apertura
+        COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
     } else if(caso=="04_reloj_perdido_regando"){
         rtc.fecha.hora=10; arrancar(); COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)==false);
         suelo=4095; COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)); COMPRUEBA(agua==1);
@@ -514,6 +515,13 @@ int main(int argc,char** argv){
         obsAbrir=9; web("detenerPuertas"); web("cerrarPuertas"); ESPERA(PT_CERRADAS,30); COMPRUEBA(!tiene("Posible atasco"));
         calibrarWeb(); COMPRUEBA(calibrarWeb()==409); COMPRUEBA(hasta([]{return !calibrando;},40)); COMPRUEBA(tiene("Calibración completada"));
         calibrarWeb(); web("detenerPuertas"); COMPRUEBA(tiene("Calibración cancelada"));
+    } else if(caso=="14_valvula_lenta"){
+        // Con 120 s de recorrido y 120 s de pausa manual tiene que verse abierta
+        arrancarCerradas(); corre(25); COMPRUEBA(config({{"durV","120"}})==200);
+        COMPRUEBA(web("abrirValvula")==200); corre(1); COMPRUEBA(valvulaRestaSeg()==120);
+        corre(121); COMPRUEBA(estadoValvula==VALV_DETENIDA_ABIERTA && valvulaRestaSeg()==0);
+        corre(100); COMPRUEBA(estadoValvula==VALV_DETENIDA_ABIERTA);
+        COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_CERRADA;},160));
     } else return 2;
     std::cout<<std::flush;
 }

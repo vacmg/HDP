@@ -730,6 +730,13 @@ void vigilarTiempoAgua() {
   }
 }
 
+// Segundos que faltan para dar por terminado el movimiento (0 = parada).
+int valvulaRestaSeg() {
+  if (estadoValvula != VALV_ABRIENDO && estadoValvula != VALV_CERRANDO) return 0;
+  unsigned long t = millis() - inicioMovValvula;
+  return t >= duracionMovValvulaMs ? 0 : (int)((duracionMovValvulaMs - t + 999) / 1000);
+}
+
 void actualizarValvula() {
   unsigned long t = millis() - inicioMovValvula;
   switch (estadoValvula) {
@@ -1622,7 +1629,7 @@ input[type=number]{width:80px}
   <div><div class="lbl">Viento</div><div class="val" id="viento">-- m/s</div><div class="lbl" style="font-size:11px" id="vientoF"></div></div>
   <div><div class="lbl">Temp amb.</div><div class="val" id="temp">--°C</div><div class="lbl" style="font-size:11px" id="tempF"></div></div>
   <div><div class="lbl">Hum. amb.</div><div class="val" id="humAmb">--%</div></div>
-  <div><div class="lbl">Válvula</div><div class="val" id="valvula">--</div></div>
+  <div><div class="lbl">Válvula</div><div class="val" id="valvula">--</div><div class="lbl" style="font-size:11px" id="valvResta"></div></div>
   <div><div class="lbl">Puertas</div><div class="val" id="puertas">--</div><div class="lbl" style="font-size:11px" id="franjaTxt"></div><div class="lbl" style="font-size:11px" id="maniobra"></div></div>
   <div><div class="lbl">Corriente</div><div class="val" id="corr">-- A</div><div class="lbl" style="font-size:11px" id="ciclo"></div></div>
 </div>
@@ -1663,7 +1670,8 @@ input[type=number]{width:80px}
 <small>Si encendido y apagado son iguales, el riego por horario queda desactivado.</small>
 <div class="row">Umbral humedad (%): <input type="number" name="uHum" min="0" max="98" value="%UHUM%"></div>
 <div class="row">Histéresis humedad (%): <input type="number" name="hHum" min="0" max="20" value="%HHUM%"></div>
-<div class="row">Duración válvula (s): <input type="number" name="durV" min="1" max="120" value="%DURV%"></div>
+<div class="row">Tiempo que tarda la válvula en abrir o cerrar (s): <input type="number" name="durV" min="1" max="120" value="%DURV%"></div>
+<small>No es el tiempo de riego. Pon lo que tarda el motor en hacer el recorrido completo, con unos segundos de margen.</small>
 <div class="row">Máximo seguido con agua (min): <input type="number" name="maxR" min="1" max="720" value="%MAXR%"></div>
 <small>Al alcanzar este límite la válvula se cierra, también en modo manual o sin reloj, y el riego automático espera a la franja siguiente.</small>
 </div>
@@ -1859,6 +1867,7 @@ function actualizar(){
     el('temp').innerText = (d.tempOK ? d.temp : '--') + '°C';
     el('humAmb').innerText = (d.humOK ? d.humAmb : '--') + '%';
     el('valvula').innerText = d.valvula;
+    el('valvResta').innerText = d.valvResta > 0 ? 'termina en ' + d.valvResta + ' s' : '';
     el('puertas').innerText = d.puertas;
     el('puertas').className = d.puertas.startsWith('ERROR') ? 'val mal' : 'val';
     el('calib').innerText = d.calibMsg;
@@ -2140,6 +2149,7 @@ void handleDatos() {
   json += "\"tempF\":" + String(temperaturaFiltrada, 1) + ",";
   json += "\"humAmb\":" + String(humedadAmbiente, 0) + ",";
   json += "\"valvula\":\"" + estadoValvulaTxt() + "\",";
+  json += "\"valvResta\":" + String(valvulaRestaSeg()) + ",";
   json += "\"calib\":" + String(recorridoCerrarMs > 0 ? "true" : "false") + ",";
   json += "\"valvDesc\":" + String(estadoValvula == VALV_DETENIDA_INDEFINIDA ? "true" : "false") + ",";
   json += "\"riegoBloq\":" + String(riegoBloqueado ? "true" : "false") + ",";
@@ -2163,12 +2173,15 @@ void handleDatos() {
 
 void handleManual() {
   unsigned long ovMs = (unsigned long)manualOverrideSeg * 1000UL;
+  // La pausa cuenta desde que la valvula termina: si no, con un movimiento largo
+  // el automatico la cerraria antes de llegar a abierta.
+  unsigned long ovValvMs = ovMs + (unsigned long)duracionValvula * 1000UL;
   String accion = server.arg("accion");
   // Las paradas van primero y no dependen de ningun modo ni estado.
   if (accion == "detenerPuertas")      { puertasParar(); }
   else if (accion == "detenerValvula") { solicitarDetenerValvula(); activarOverrideMs(ovRiego, ovMs); }
   // La valvula es independiente de la calibracion de las puertas.
-  else if (accion == "cerrarValvula")  { forzarCierreValvula(); activarOverrideMs(ovRiego, ovMs); }
+  else if (accion == "cerrarValvula")  { forzarCierreValvula(); activarOverrideMs(ovRiego, ovValvMs); }
   else if (accion == "abrirValvula") {
     riegoBloqueado = false;
     if (valvulaCerrando() || estadoValvula == VALV_DETENIDA_INDEFINIDA) aguaActiva = false;  // nuevo plazo
@@ -2176,7 +2189,7 @@ void handleManual() {
       responder(500, "text/plain", "No se abre la válvula: no se pudo guardar su estado en la memoria. Inténtalo de nuevo.");
       return;
     }
-    activarOverrideMs(ovRiego, ovMs);
+    activarOverrideMs(ovRiego, ovValvMs);
   }
   else if (accion == "abrirPuertas" || accion == "cerrarPuertas") {
     bool abrir = (accion == "abrirPuertas");
