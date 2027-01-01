@@ -4,6 +4,8 @@
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
 //
 //   CAMBIOS v2.17:
+//   - Valvula: pines de abrir y cerrar intercambiados, segun el cableado real.
+//     El estado guardado antes no se usa: el primer arranque cierra.
 //   - Mensajes de la web: cada fallo de puertas explica el motivo y que hacer.
 //     Avisos de viento fuerte, sensor de temperatura, reloj y calibracion.
 //     Las respuestas salen en la pagina, sin ventanas emergentes.
@@ -105,8 +107,9 @@
 // ============================================================
 //   PINES  (ESP32-S3)
 // ============================================================
-const int MOSFET_ABRIR  = 8;
-const int MOSFET_CERRAR = 9;
+// Segun el cableado real: hasta la v2.17 inicial estaban al reves (8 abrir, 9 cerrar)
+const int MOSFET_ABRIR  = 9;
+const int MOSFET_CERRAR = 8;
 
 const int BTS_RPWM = 10;
 const int BTS_LPWM = 11;
@@ -260,7 +263,7 @@ unsigned long inicioMovValvula = 0;
 const unsigned long DEAD_TIME_VALV = 500;
 unsigned long duracionMovValvulaMs = 0;   // fijada al energizar: la web no la altera en marcha
 
-// Ultimo dato guardado en NVS ("estV2"). Se graba DESCONOCIDA antes de mover.
+// Ultimo dato guardado en NVS ("estV3"). Se graba DESCONOCIDA antes de mover.
 const int VALV_NVS_CERRADA = 0;
 const int VALV_NVS_ABIERTA = 1;
 const int VALV_NVS_DESCONOCIDA = 2;
@@ -575,8 +578,8 @@ void cargarConfig() {
     for (int i = 0; i < N_FLOAT; i++) c.decimales[i] = prefs.getFloat(CAMPOS_FLOAT[i].clave, CAMPOS_FLOAT[i].def);
   }
   // "estV" (hasta v2.14) podia decir "cerrada" tras una apertura interrumpida:
-  // no se migra. Sin "estV2" la posicion es desconocida y setup() cierra.
-  int est = prefs.getInt("estV2", VALV_NVS_DESCONOCIDA);
+  // no se migra, ni "estV2", guardada con los pines al reves. Sin "estV3" la posicion es desconocida y setup() cierra.
+  int est = prefs.getInt("estV3", VALV_NVS_DESCONOCIDA);
   estadoValvula = (est == VALV_NVS_CERRADA) ? VALV_DETENIDA_CERRADA :
                   (est == VALV_NVS_ABIERTA) ? VALV_DETENIDA_ABIERTA : VALV_DETENIDA_INDEFINIDA;
   prefs.end();
@@ -604,7 +607,7 @@ bool guardarConfig() {
 
 bool guardarEstadoValvula(int est) {
   if (!prefs.begin("config", false)) return false;
-  bool ok = prefs.putInt("estV2", est) > 0;
+  bool ok = prefs.putInt("estV3", est) > 0;
   prefs.end();
   if (!ok) Serial.println("ERROR: no se pudo guardar el estado de la valvula");
   return ok;
