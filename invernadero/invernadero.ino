@@ -1,7 +1,15 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.14 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.15 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.15:
+//   - FIX: cerrar con las puertas ya cerradas (p.ej. al encender) acababa
+//     siempre en ERROR: los finales de carrera internos cortan la corriente
+//     y el cierre no se podia confirmar. Ahora, si al cerrar no se detecta
+//     consumo, se abre un poco y se vuelve a cerrar. El cierre se sigue
+//     confirmando solo por corriente; si tampoco la hay, queda en ERROR.
+//     Con viento fuerte no se hace esta apertura.
 //
 //   CAMBIOS v2.14:
 //   - Reapertura tras viento: si el viento cierra las puertas que estaban
@@ -213,6 +221,16 @@ int pwmActualPuertas    = 0;
 
 unsigned long inicioCorrienteAlta = 0;
 unsigned long inicioCorrienteBaja = 0;
+
+// Verificacion de puertas ya cerradas: cerrar sin consumo -> abrir un poco ->
+// volver a cerrar. Una sola vez por orden; puertasDetener() la reinicia.
+enum Verificacion { VERIF_NO, VERIF_ABRIENDO, VERIF_CERRANDO };
+Verificacion verificacion = VERIF_NO;
+bool errorVerificado = false;   // el cierre fallido ya incluia la verificacion
+// Tiempo midiendo corriente tras el arranque, antes de verificar y durante
+// la apertura. El recorrido abierto debe bastar para medir al volver a cerrar.
+const unsigned long VERIF_MEDIDA_MS = 1000;
+
 bool corrienteMovimientoDetectada = false; // requiere corriente real antes de aceptar fin de carrera
 
 // Pulsadores (pulsacion larga + toggle)
@@ -605,6 +623,7 @@ void puertasDetener() {
   inicioCorrienteAlta = 0;
   inicioCorrienteBaja = 0;
   corrienteMovimientoDetectada = false;
+  verificacion = VERIF_NO;
 }
 
 bool puertasAbiertasOAbriendo() {
@@ -615,6 +634,10 @@ bool puertasAbiertasOAbriendo() {
 void puertasSolicitarMover(bool abrir) {
   EstadoPuertas destino       = abrir ? PT_ABIERTAS : PT_CERRADAS;
   EstadoPuertas moviendoHacia = abrir ? PT_ABRIENDO : PT_CERRANDO;
+
+  // Una orden de abrir durante la apertura de verificacion la convierte en
+  // una apertura normal.
+  if (abrir) verificacion = VERIF_NO;
 
   if (estadoPuertas == destino) return;
   if (estadoPuertas == moviendoHacia) return;
@@ -660,6 +683,16 @@ void moverMotorPuertas(bool abriendo) {
     estadoPuertas = PT_CERRANDO;
     Serial.println("Puertas CERRANDO");
   }
+  inicioMovPuertas = millis();
+}
+
+// Encadena el siguiente movimiento de la verificacion.
+void puertasVerificar(Verificacion fase) {
+  puertasDetener();
+  verificacion = fase;
+  pausaPuertasMs = DEAD_TIME_INVERSION;
+  movPendiente = (fase == VERIF_ABRIENDO) ? PT_ABRIENDO : PT_CERRANDO;
+  estadoPuertas = PT_PAUSA_ANTES_MOVER;
   inicioMovPuertas = millis();
 }
 
@@ -750,6 +783,25 @@ void actualizarPuertas() {
     inicioCorrienteBaja = 0;
   }
 
+  // Cerrar sin consumo: puede que ya estuvieran cerradas. Se comprueba
+  // abriendo un poco y volviendo a cerrar, nunca con viento fuerte o sin medir.
+  unsigned long tiempoVerif = guardCorrienteMs + VERIF_MEDIDA_MS;
+  if (transcurrido >= tiempoVerif && transcurrido < tiempoMax) {
+    if (verificacion == VERIF_ABRIENDO) {
+      // Se cierra siempre, aunque no haya habido consumo, para no dejarlas
+      // abiertas si lo que falla es la medida de corriente.
+      Serial.println("Verificacion: volviendo a cerrar");
+      puertasVerificar(VERIF_CERRANDO);
+      return;
+    }
+    if (estadoPuertas == PT_CERRANDO && verificacion == VERIF_NO &&
+        !corrienteMovimientoDetectada && vientoInicializado && !vientoAlto) {
+      Serial.println("Cierre sin consumo: verificando si ya estaban cerradas (abrir un poco y cerrar)");
+      puertasVerificar(VERIF_ABRIENDO);
+      return;
+    }
+  }
+
   // El timeout NO confirma que se haya alcanzado el extremo. Puede haber
   // un sensor de corriente defectuoso, un atasco o un problema mecanico.
   if (transcurrido >= tiempoMax) {
@@ -759,6 +811,7 @@ void actualizarPuertas() {
     causaError = corrienteMovimientoDetectada ? CE_TIMEOUT : CE_SIN_CORRIENTE;
     errorAbriendo  = eraAbriendo;
     errorCorriente = corrienteTimeout;
+    errorVerificado = (verificacion == VERIF_CERRANDO);
     puertasDetener();
     estadoPuertas = PT_ERROR;
     reintentosRestantes = 0;
@@ -787,7 +840,8 @@ void aplicarProteccionViento() {
   // no espere al intervalo periodico de automatismos de puertas.
   if (vientoAlto && estadoPuertas != PT_ERROR && puertasAbiertasOAbriendo()) {
     Serial.println("[SEGURIDAD] viento fuerte: orden inmediata de cierre");
-    cerradaPorViento = true;
+    // La apertura de verificacion no cuenta como puertas abiertas
+    if (verificacion == VERIF_NO) cerradaPorViento = true;
     puertasCerrar();
   }
 }
@@ -805,11 +859,14 @@ void checkPuertas() {
   if (vientoAlto) {
     if (abierta) {
       Serial.println("[PUERTAS] cerrar por viento");
-      cerradaPorViento = true;
+      if (verificacion == VERIF_NO) cerradaPorViento = true;
       puertasCerrar();
     }
     return;
   }
+
+  // No interrumpir la apertura de verificacion (p.ej. cerrando por temperatura)
+  if (verificacion == VERIF_ABRIENDO) return;
 
   // Si las puertas estan abiertas y no hay viento, la marca ya no aplica
   if (abierta) cerradaPorViento = false;
@@ -1557,6 +1614,7 @@ String estadoPuertasTxt() {
 // no usar comillas dobles ni barras invertidas en estos textos.
 String avisoPuertasTitulo() {
   if (estadoPuertas != PT_ERROR) {
+    if (verificacion != VERIF_NO) return "Comprobando la posición de las puertas";
     if (!invertidasPorAtasco) return "";
     return errorAbriendo ? "Posible atasco al abrir las puertas"
                          : "Posible atasco al cerrar las puertas";
@@ -1576,6 +1634,9 @@ String avisoPuertasTitulo() {
 String avisoPuertasDetalle() {
   String medida = String(errorCorriente, 2) + " A";
   if (estadoPuertas != PT_ERROR) {
+    if (verificacion != VERIF_NO)
+      return "No se detectó consumo al cerrar, quizá porque ya estaban cerradas. Se abren un "
+             "poco y se vuelven a cerrar para confirmarlo.";
     if (!invertidasPorAtasco) return "";
     return "El consumo llegó a " + medida + " (límite " + String(corrienteAtasco, 1) +
            " A) y se ha invertido el movimiento. Comprueba que nada estorbe en el recorrido.";
@@ -1594,8 +1655,10 @@ String avisoPuertasDetalle() {
           "alimentación y los cables del motor. Si se movieron, revisa los cables "
           "R_IS/L_IS, «Volts por amperio» y «Corriente mínima». Después pulsa «Cerrar puertas».";
       if (!errorAbriendo)
-        t += " Si ya estaban cerradas del todo, puede ser una falsa alarma: en ese caso no "
-             "hay consumo que medir y el error se repetirá al cerrar.";
+        t += errorVerificado
+          ? " También se ha probado a abrir un poco y volver a cerrar, sin poder confirmar el cierre."
+          : " Si ya estaban cerradas, puede ser una falsa alarma: no se pudo comprobar abriendo "
+            "un poco por viento fuerte o por un «Tiempo recorrido» demasiado corto.";
       break;
     case CE_TIMEOUT:
       t = "Tras " + String(tiempoRecorrido + margenSeguridad) + " s no se confirmó el final (" +
@@ -1743,7 +1806,7 @@ void handleManual() {
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.14 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.15 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
