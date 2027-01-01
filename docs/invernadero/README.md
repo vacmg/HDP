@@ -27,20 +27,18 @@ Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Est�
 | 07 | Corregido en la v2.15: toda inversión respeta 300 ms desde que se cortó el motor. |
 | 08 | El viento se mide cada segundo. Tres segundos seguidos sobre el máximo cierran con cualquier suavizado, y 100 es ahora realmente el más lento. Sin medida no se abre. |
 | 09 | La web corre en otra tarea y envía las respuestas sin retener el control. No se admite configuración con las puertas en movimiento. El panel muestra el mayor hueco entre controles con el motor en marcha. |
-| 10 | Usuario y clave en toda la web, guardados en `credenciales.h` fuera del repositorio y una cabecera propia en las órdenes para rechazar las de otras páginas. |
+| 10 | Las órdenes llevan una cabecera propia para rechazar las de otras páginas. La web no pide usuario ni clave, como en la v2.14: quien entre en la WiFi puede manejar el invernadero. |
 | 11 | La reapertura tras viento se olvida al enfriar o con una orden manual. |
 | 12 | Configuración validada completa y guardada en un solo bloque, con la anterior intacta si algo falla. 20 + 5 s se respeta. Sin PWM no hay movimiento. |
 | 13 | El panel marca los datos caducados y la falta de conexión, y muestra los valores filtrados y la última maniobra con su hora y causa. |
 
-**Límites que el software no resuelve.** Con una sola medida de corriente no se detecta que falte uno de los dos actuadores, y ninguna señal confirma que el agua esté cortada. Hacen falta finales de carrera por hoja y un sensor de caudal o posición. Por eso la web indica «estimada». Un anemómetro desconectado se ve igual que la calma: el panel solo avisa tras 12 h sin girar. Con el suelo seco calibrado cerca de 4095 no se detecta un cable cortado. La clave web viaja por HTTP, protegida solo por el cifrado WiFi. No hay un corte de motor independiente del ESP32. El límite de 200 ms y los umbrales de corriente deben contrastarse con medidas reales. Un reinicio del ESP32 borra el recuento de atascos y el bloqueo por tiempo máximo de riego.
+**Límites que el software no resuelve.** Con una sola medida de corriente no se detecta que falte uno de los dos actuadores, y ninguna señal confirma que el agua esté cortada. Hacen falta finales de carrera por hoja y un sensor de caudal o posición. Por eso la web indica «estimada». Un anemómetro desconectado se ve igual que la calma: el panel solo avisa tras 12 h sin girar. Con el suelo seco calibrado cerca de 4095 no se detecta un cable cortado. La web solo está protegida por la clave WiFi, que es visible en el repositorio. No hay un corte de motor independiente del ESP32. El límite de 200 ms y los umbrales de corriente deben contrastarse con medidas reales. Un reinicio del ESP32 borra el recuento de atascos y el bloqueo por tiempo máximo de riego.
 
 **Pruebas.** Requieren Python 3 y g++, sin placa ni red.
 
 ```bash
 python3 docs/invernadero/probar_invernadero.py
 ```
-
-**Antes de compilar,** copiar `invernadero/credenciales.ejemplo.h` como `credenciales.h` y poner una clave web. La red y la clave WiFi siguen en `invernadero.ino` y no cambian. Como esa clave es visible en el repositorio, conviene sustituirla.
 
 **Primera puesta en marcha, con el recorrido despejado y el agua vigilada:**
 

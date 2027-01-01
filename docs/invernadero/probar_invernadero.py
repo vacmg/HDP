@@ -7,7 +7,7 @@ obstáculos, fallos de medida) y de válvula (posición y NVS que sobrevive a un
 corte). millis() es de 32 bits y desborda a los pocos segundos de cada caso.
 En cada paso se comprueba además que no se energizan dos sentidos a la vez, que
 la inversión respeta 300 ms y que en ERROR el motor está cortado. Las órdenes web
-pasan por las rutas registradas, con autenticación y cerrojo simulados.
+pasan por las rutas registradas, con cabecera y cerrojo simulados.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -54,19 +54,15 @@ void xSemaphoreGive(int*){assert(cogido); cogido=0;}
 void vTaskDelay(int){assert(!cogido);}
 int xTaskCreatePinnedToCore(void(*)(void*),const char*,int,void*,int,void*,int){return pdPASS;}
 struct { void restart(){exit(9);} } ESP;
-#define USUARIO_WEB "usuario"
-#define CLAVE_WEB "clave-web-prueba"
 struct WebServer {
     WebServer(int){}
     std::unordered_map<string,String> parametros;
     std::map<string,std::function<void()>> rutas;
-    int codigo=0; string cuerpo; bool autenticado=true; String cabecera="1";
+    int codigo=0; string cuerpo; String cabecera="1";
     bool hasArg(string k){return parametros.count(k);}
     String arg(string k){return parametros[k];}
     void send(int c,const char* = "",const String& t = ""){assert(!cogido); codigo=c; cuerpo=t;}
     void sendHeader(const char*,const char*){}
-    bool authenticate(const char* u,const char* c){return autenticado && string(u)==USUARIO_WEB && string(c)==CLAVE_WEB;}
-    void requestAuthentication(){codigo=401;}
     String header(const char*){return cabecera;}
     void collectHeaders(const char**,int){}
     void on(const char* r,int,std::function<void()> f){rutas[r]=f;}
@@ -441,15 +437,12 @@ int main(int argc,char** argv){
     // ---------- 10 acceso ----------
     } else if(caso=="10_sin_autorizacion"){
         arrancarCerradas(); corre(25); auto cfg=Preferences::cfg; int e=estadoValvula;
-        for(int modo=0;modo<2;modo++){
-            server.autenticado=modo; server.cabecera=modo?"":"1";  // 0: sin clave; 1: desde otra página
-            for(const char* o:{"abrirPuertas","abrirValvula","detenerPuertas"}) COMPRUEBA(web(o)==(modo?403:401));
-            COMPRUEBA(config({{"tRec","20"}})==(modo?403:401)); COMPRUEBA(calibrarWeb()==(modo?403:401));
-            server.parametros={{"t","1798626600"}}; COMPRUEBA(pide("/ponerHora")==(modo?403:401));
-            if(!modo) COMPRUEBA(pide("/")==401 && pide("/datos")==401);
-            corre(5); COMPRUEBA(estadoPuertas==PT_CERRADAS && !motorValvula() && !calibrando);
-            COMPRUEBA(estadoValvula==e && tiempoRecorrido==6 && Preferences::cfg==cfg);
-        }
+        server.cabecera="";  // orden enviada desde otra página
+        for(const char* o:{"abrirPuertas","abrirValvula","detenerPuertas"}) COMPRUEBA(web(o)==403);
+        COMPRUEBA(config({{"tRec","20"}})==403); COMPRUEBA(calibrarWeb()==403);
+        server.parametros={{"t","1798626600"}}; COMPRUEBA(pide("/ponerHora")==403);
+        corre(5); COMPRUEBA(estadoPuertas==PT_CERRADAS && !motorValvula() && !calibrando);
+        COMPRUEBA(estadoValvula==e && tiempoRecorrido==6 && Preferences::cfg==cfg);
         COMPRUEBA(server.rutas.size()==6);
         entrada[PIN_PULSADOR_EXTERIOR]=LOW; corre(5.2); COMPRUEBA(estadoPuertas==PT_ABRIENDO); // mando físico disponible
 
@@ -545,7 +538,6 @@ if __name__ == "__main__":
     fallos = 0
     with tempfile.TemporaryDirectory() as temporal:
         fuente, binario = (Path(temporal) / n for n in ("ensayo.cpp", "ensayo"))
-        (Path(temporal) / "credenciales.h").touch()   # las claves de prueba van en el preámbulo
         fuente.write_text(P + '\n#line 1 "invernadero.ino"\n' + sketch + '\n#line 1 "pruebas"\n' + PRUEBAS)
         subprocess.run(["g++", "-std=c++17", "-O1", str(fuente), "-o", str(binario)], check=True)
 
