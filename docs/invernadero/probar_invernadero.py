@@ -158,7 +158,7 @@ int calibrarWeb(){ return pide("/calibrar"); }
 bool motorPuertas(){ return pwm[BTS_RPWM]||pwm[BTS_LPWM]||gpio[BTS_REN]||gpio[BTS_LEN]; }
 // Parada conserva la señal (VALV_MANTENER_SENAL): eso no es un movimiento
 bool motorValvula(){ return estadoValvula!=VALV_DETENIDA_CERRADA&&estadoValvula!=VALV_DETENIDA_ABIERTA&&(gpio[MOSFET_ABRIR]||gpio[MOSFET_CERRAR]); }
-void arrancar(){ setup(); }
+void arrancar(){ setup(); aperturaArranque=false; } // su apertura inicial tiene casos propios
 void arrancarCerradas(){ arrancar(); COMPRUEBA(hasta([]{return estadoPuertas==PT_CERRADAS;},30)); COMPRUEBA(pos==0); }
 void calibrar(){ calibrarWeb(); COMPRUEBA(hasta([]{return !calibrando;},40)); COMPRUEBA(estadoPuertas==PT_CERRADAS&&pos==0&&recorridoCerrarMs>0); }
 #define ESPERA(estado,seg) COMPRUEBA(hasta([&]{return estadoPuertas==estado;},seg))
@@ -539,6 +539,25 @@ int main(int argc,char** argv){
         web("abrirValvula"); corre(30); COMPRUEBA(agua==1 && estadoValvula==VALV_DETENIDA_ABIERTA && gpio[MOSFET_ABRIR] && !gpio[MOSFET_CERRAR]);
         corre(200); COMPRUEBA(agua==1); web("cerrarValvula"); corre(30);
         COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA); corre(300); COMPRUEBA(agua==0);
+    } else if(caso=="15_apertura_al_arrancar"){
+        pos=atoi(argv[3])%2; setup(); ESPERA(PT_ABIERTAS,60); COMPRUEBA(pos==1); // parte abierta o cerrada
+        corre(aperturaTemporalSeg-2); COMPRUEBA(estadoPuertas==PT_ABIERTAS);
+        ESPERA(PT_CERRADAS,20); COMPRUEBA(pos==0 && overrideActivo(ovPuertas));
+        arranquesAbrir=0; corre(manualOverrideSeg+120); COMPRUEBA(!arranquesAbrir && !overrideActivo(ovPuertas)); // una vez
+        sht31.t=35; puertasPorHorario=false; corre(200); COMPRUEBA(pos==1);   // el automático vuelve a mandar
+    } else if(caso=="15_arranque_con_viento"){
+        // Con viento no se abre; al calmarse termina la comprobación y entonces sí
+        pos=0.5; simViento=true; setup(); corre(90); COMPRUEBA(pos==0 && !arranquesAbrir && aperturaArranque);
+        simViento=false; ESPERA(PT_ABIERTAS,200); ESPERA(PT_CERRADAS,60);
+        // Viento justo al quedar cerradas: se anula
+        aperturaArranque=true; vientoAlto=true; checkAperturaArranque(); COMPRUEBA(!aperturaArranque && estadoPuertas==PT_CERRADAS);
+    } else if(caso=="15_arranque_anulado"){
+        setup(); corre(1); int n=atoi(argv[3]);
+        if(n==0) web("cerrarPuertas"); else if(n==1) web("detenerPuertas"); else return 77;
+        corre(20); if(n==1){ COMPRUEBA(estadoPuertas==PT_ERROR); web("cerrarPuertas"); }
+        corre(60); COMPRUEBA(estadoPuertas==PT_CERRADAS && pos==0 && !aperturaArranque && cierreTemporalEn==0);
+    } else if(caso=="15_arranque_averiado"){
+        obsAbrir=0.0; obsCerrar=0.5; pos=0.5; setup(); corre(200); COMPRUEBA(pos==0.5 && estadoPuertas==PT_ERROR);
     } else if(caso=="14_valvula_de_rele"){
         // Un tiempo de recorrido guardado de antes no retrasa el estado
         arrancarCerradas(); corre(25); duracionValvula=120; COMPRUEBA(guardarConfig());
@@ -557,7 +576,7 @@ BARRIDOS = {"01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": 
             "03_inversion_a_medias": range(0, 45),
             "03_perdida_cerrando": range(0, 60), "03_perdida_cerrando_sin_calibrar": range(0, 130), "04_corte": range(0, 70),
             "08_plazo_con_cualquier_filtro": range(0, 11), "12_nvs_aleatoria": range(0, 20),
-            "12_pwm_averiado": range(0, 2)}
+            "12_pwm_averiado": range(0, 2), "15_apertura_al_arrancar": range(0, 2), "15_arranque_anulado": range(0, 2)}
 
 if __name__ == "__main__":
     if len(sys.argv) > 2:

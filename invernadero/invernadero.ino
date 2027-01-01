@@ -1,7 +1,12 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.20 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.21 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.21:
+//   - Al arrancar, cuando las puertas terminan de comprobar que estan
+//     cerradas, se abren una vez como con el pulsador: apertura temporal,
+//     cierre y vuelta al automatico. Con viento fuerte o error no se abren.
 //
 //   CAMBIOS v2.20:
 //   - Fuera de la web dos ajustes de la valvula que sobraban: el tiempo de
@@ -362,6 +367,7 @@ const unsigned long PULSADOR_PARADA_MS = 50;   // durante la calibracion basta u
 
 unsigned long cierreTemporalEn = 0;
 bool cierreTemporalPendiente = false;
+bool aperturaArranque = false;      // falta la apertura temporal del arranque
 
 // v2.12: overrides separados (riego / puertas)
 struct OverrideManual {
@@ -1342,9 +1348,36 @@ void checkPuertas() {
 //   - Activa override manual de PUERTAS.
 //   - Viento: bloquea solo apertura, no cierre.
 // ============================================================
+int overrideTemporalSeg() { return max(manualOverrideSeg, aperturaTemporalSeg + 10); }
+
+// Abre, espera aperturaTemporalSeg y cierra; despues vuelve el automatico.
+void abrirTemporal(const char* motivo) {
+  puertasAbrir(motivo);
+  cierreTemporalPendiente = true;
+  activarOverrideMs(ovPuertas, (unsigned long)overrideTemporalSeg() * 1000UL);
+}
+
+// Una sola vez por arranque, al quedar las puertas cerradas y comprobadas.
+// Cualquier orden de una persona o un fallo la anulan.
+void checkAperturaArranque() {
+  if (!aperturaArranque || buscandoReferencia()) return;
+  if (estadoPuertas != PT_CERRADAS) {
+    if (estadoPuertas == PT_ERROR || puertasAbiertasOAbriendo()) aperturaArranque = false;
+    return;
+  }
+  if (!vientoInicializado) return;   // sin medida de viento no se abre: espera
+  aperturaArranque = false;
+  if (vientoAlto) {
+    Serial.println("Apertura de arranque anulada: viento fuerte");
+    return;
+  }
+  Serial.printf("Apertura de arranque: %d s\n", aperturaTemporalSeg);
+  abrirTemporal("arranque");
+}
+
 void pulsarAccion(const char* nombre) {
   if (!buscandoReferencia()) cerradaPorViento = false;
-  int overrideSeg = max(manualOverrideSeg, aperturaTemporalSeg + 10);
+  int overrideSeg = overrideTemporalSeg();
   unsigned long overrideMs = (unsigned long)overrideSeg * 1000UL;
 
   if (buscandoReferencia()) {
@@ -1357,9 +1390,7 @@ void pulsarAccion(const char* nombre) {
       Serial.printf("Pulsador %s ignorado: viento fuerte (no se abre)\n", nombre);
       return;
     }
-    puertasAbrir("pulsador");
-    cierreTemporalPendiente = true;
-    activarOverrideMs(ovPuertas, overrideMs);
+    abrirTemporal("pulsador");
     Serial.printf("Pulsador %s -> apertura temporal %d s (override %d s)\n",
                   nombre, aperturaTemporalSeg, overrideSeg);
   } else if (puertasAbiertasOAbriendo()) {
@@ -1471,6 +1502,7 @@ void calibIniciar() {
   Serial.println("[CALIB] Iniciando ciclo CERRAR -> ABRIR -> CERRAR...");
   Serial.println("[CALIB] ASEGURATE DE QUE EL RECORRIDO ESTA DESPEJADO");
   calibrando = true;
+  aperturaArranque = false;
   calibResultado = "";
   calibFase = 0;
   cerradaPorViento = false;
@@ -1792,7 +1824,8 @@ Requiere que la hora del RTC esté ajustada.</small>
 &bull; Si están abiertas o abriéndose: cierra.<br>
 &bull; Si están paradas o en ERROR: cierra para recuperar la referencia. Al terminar abren un instante y vuelven a cerrar.<br>
 &bull; Durante la calibración basta un toque para detenerlas.<br>
-El temporizador empieza a contar cuando la puerta termina de abrirse.</small>
+El temporizador empieza a contar cuando la puerta termina de abrirse.<br>
+Al encender el equipo, tras comprobar que están cerradas, las puertas también se abren una vez durante este tiempo (salvo con viento fuerte).</small>
 </div>
 
 <div class="card">
@@ -2288,6 +2321,7 @@ void handleManual() {
       return;
     }
     puertasRearmar();
+    aperturaArranque = false;
     cierreTemporalEn = 0;
     cierreTemporalPendiente = false;
     if (abrir) puertasAbrir("orden web");
@@ -2355,7 +2389,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.20 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.21 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
@@ -2433,6 +2467,7 @@ void setup() {
 
   // Autohoming: busca la referencia. Cerrar es lo unico permitido desde PT_ERROR.
   puertasCerrar("arranque");
+  aperturaArranque = true;
   Serial.println("Sistema listo - cerrando puertas (autohoming)");
 
   // Al final: desde aqui la web comparte el estado con loop()
@@ -2457,6 +2492,7 @@ void cicloControl() {
   actualizarCalibracion();
   aplicarProteccionViento();
   checkPulsadores();
+  checkAperturaArranque();
   checkCierreTemporal();
 
   unsigned long ahora = millis();

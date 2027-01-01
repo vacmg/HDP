@@ -42,7 +42,7 @@ python3 docs/invernadero/probar_invernadero.py
 
 **Primera puesta en marcha, con el recorrido despejado y el agua vigilada:**
 
-1. Al arrancar, comprobar que la válvula cierra y que las puertas cierran, abren un poco y vuelven a cerrar.
+1. Al arrancar, comprobar que la válvula cierra y que las puertas cierran, abren un poco y vuelven a cerrar. Después se abren una vez durante la apertura temporal y se cierran (v2.21).
 2. Pulsar «Calibrar puertas». Hasta entonces, cada cierre termina con una apertura breve de comprobación. Hay que repetirlo al cambiar la velocidad o la rampa.
 3. Probar «Parar puertas» en cada sentido y durante la calibración.
 4. Simular un atasco con un obstáculo blando, nunca con personas, y medir el tiempo hasta el corte.
