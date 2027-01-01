@@ -1,7 +1,13 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.27 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.28 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.28:
+//   - Riego automatico con PID por pulsos en vez de histeresis: riega unos
+//     minutos, espera a ver el efecto en el sensor y vuelve a calcular.
+//     Aprende solo cuanto sube la humedad por minuto y cuanto tarda.
+//   - Limite de agua al dia configurable, y bloqueo si el riego no se nota.
 //
 //   CAMBIOS v2.27:
 //   - El anemometro se lee por VOLTAJE (sale de 0 a 3,8 V), no por pulsos:
@@ -23,7 +29,6 @@
 //   - Asistente web para calibrar el anemometro: comprueba los pulsos por
 //     vuelta y calcula los m/s por Hz comparando con otro anemometro, con el
 //     dato del fabricante o con el tamano de las cazoletas.
-//     (La v2.22 es el riego con PID, en su propia rama.)
 //
 //   CAMBIOS v2.21:
 //   - Al arrancar, cuando las puertas terminan de comprobar que estan
@@ -198,10 +203,10 @@ void puertasParar();
 int onHora = 10, onMin = 0;
 int offHora = 11, offMin = 0;
 int duracionValvula    = 20;   // solo para valvulas motorizadas (ver VALV_MANTENER_SENAL)
-int maxRiegoMin        = 120;  // sin uso: conserva el formato de la configuracion guardada
+int limiteDiarioMin    = 30;   // riego automatico: maximo de minutos al dia
 int tiempoManualMin    = 30;   // valvula abierta a mano: se cierra al pasar este tiempo
 int umbralHumedad      = 40;
-int histeresisHumedad  = 5;
+int histeresisHumedad  = 5;    // sin uso con PID: se conserva para poder volver a la v2.20
 
 int umbralTemperatura   = 28;
 int histeresisTemp      = 2;
@@ -263,8 +268,8 @@ const float KMH = 3.6f;   // km/h por cada m/s
 const CampoInt CAMPOS_INT[] = {
   {"onH", &onHora, 10, 0, 23, true},             {"onM", &onMin, 0, 0, 59, true},
   {"offH", &offHora, 11, 0, 23, true},           {"offM", &offMin, 0, 0, 59, true},
-  {"durV", &duracionValvula, 20, 1, 120, false},  {"maxR", &maxRiegoMin, 120, 1, 720, false},
-  {"uHum", &umbralHumedad, 40, 0, 98, true},     {"hHum", &histeresisHumedad, 5, 0, 20, true},
+  {"durV", &duracionValvula, 20, 1, 120, false},  {"maxD", &limiteDiarioMin, 30, 1, 720, true},
+  {"uHum", &umbralHumedad, 40, 0, 98, true},     {"hHum", &histeresisHumedad, 5, 0, 20, false},
   {"uTemp", &umbralTemperatura, 28, 0, 50, true}, {"hTemp", &histeresisTemp, 2, 0, 10, true},
   {"uViento", &umbralVientoPuertas, 15, 0, 50, false}, {"hVien", &histeresisViento, 3, 0, 20, false},
   {"minT", &minTempMovSeg, 180, 30, 3600, true},
@@ -341,9 +346,42 @@ const int VALV_NVS_DESCONOCIDA = 2;
 
 bool aguaActiva = false;          // la valvula no consta cerrada
 unsigned long aguaDesde = 0;
-bool riegoBloqueado = false;      // salto el limite de tiempo con agua
+bool riegoBloqueado = false;      // se ha regado varias veces y el sensor no lo nota
 bool riegoManual = false;         // abierta por una persona
 unsigned long riegoManualDesde = 0;
+
+// Riego automatico: un PID calcula los minutos de cada pulso. La valvula solo
+// abre o cierra y el agua tarda en llegar al sensor, asi que tras cada pulso se
+// espera a que la humedad se asiente antes de volver a calcular.
+enum FaseRiego { RIEGO_REPOSO, RIEGO_PULSO, RIEGO_ESPERA };
+FaseRiego faseRiego = RIEGO_REPOSO;
+// Ganancias en % de humedad; se pasan a minutos con la respuesta aprendida.
+const float PID_P = 0.7, PID_I = 0.2, PID_D = 0.5;
+const float PID_I_MAX = 10.0;              // % como mucho acumulados en el integral
+const float PID_BANDA = 1.0;               // no se riega por menos de esto
+const unsigned long PULSO_MIN_MS = 10000UL, PULSO_MAX_MS = 10UL * 60000UL;
+const unsigned long ESPERA_MIN_MS = 5UL * 60000UL, ESPERA_MAX_MS = 60UL * 60000UL;
+const float PULSO_SUBE_MAX = 5.0;          // % por pulso: lo que falte, en los siguientes
+const float SUBIDA_VISIBLE = 1.0;          // % que distingue el riego del ruido
+const float GANANCIA_MIN = 0.05, GANANCIA_MAX = 20.0;
+
+// Aprendido (en NVS): % que sube por minuto de agua (0 = aun no se sabe) y
+// cuanto tarda en asentarse desde que se cierra.
+float gananciaRiego = 0;
+unsigned long esperaRiegoMs = 20UL * 60000UL;
+int diaRiego = 0, regadoHoySeg = 0;        // gasto del dia, tambien en NVS
+bool diaRiegoVisto = false;
+
+float humedadFina = 0;                     // % con decimales y filtrada
+bool humedadFinaLista = false;
+float pidIntegral = 0, pidTendencia = 0;   // % y %/h
+int pidObjetivo = -1;
+unsigned long pulsoDesde = 0, pulsoMs = 0, pulsoFin = 0, pulsoRealMs = 0;
+bool pulsoAprender = false, pulsoRecortado = false;
+float pulsoHumIni = 0, pulsoHumMax = 0;
+unsigned long pulsoMaxEn = 0;
+int riegosSinRespuesta = 0;
+float minutosSinRespuesta = 0;
 
 enum EstadoPuertas {
   PT_CERRADAS,
@@ -607,8 +645,6 @@ void sanearConfig() {
 const char* errorConfig() {
   int totalMs = (tiempoRecorrido + margenSeguridad) * 1000;
   if (sueloDry - sueloWet < SUELO_RANGO_MIN) return "No se ha guardado. Suelo: el valor DRY debe superar al WET en 200 o más.";
-  if (umbralHumedad + histeresisHumedad > 99) return "No se ha guardado. Humedad: umbral más histéresis no puede pasar de 99.";
-  if (histeresisHumedad > 0 && histeresisHumedad >= umbralHumedad) return "No se ha guardado. Humedad: la histéresis debe ser menor que el umbral.";
   if (histeresisTemp > 0 && histeresisTemp >= umbralTemperatura) return "No se ha guardado. Temperatura: la histéresis debe ser menor que la de apertura.";
   if (vientoHistKmh > 0 && vientoHistKmh >= vientoMaxKmh) return "No se ha guardado. Viento: la histéresis debe ser menor que el viento máximo.";
   if (corrienteAtasco <= corrienteMinima + 0.1f) return "No se ha guardado. Corriente: la de atasco debe superar a la mínima en más de 0,1 A.";
@@ -652,8 +688,6 @@ bool leerConfigAnterior(ConfigGuardada &c) {
   memcpy(c.decimales, datos + cabeza, sizeof(c.decimales));
   if (c.version != 1 && c.version != 2) return false;
   c.enteros[N_INT - 1] = CAMPOS_INT[N_INT - 1].def;
-  for (int i = 0; i < N_INT; i++)
-    if (c.version == 2 && CAMPOS_INT[i].valor == &maxRiegoMin) c.enteros[i] = CAMPOS_INT[i].def;
   return true;
 }
 
@@ -674,6 +708,13 @@ void cargarConfig() {
   int est = prefs.getInt("estV3", VALV_NVS_DESCONOCIDA);
   estadoValvula = (est == VALV_NVS_CERRADA) ? VALV_DETENIDA_CERRADA :
                   (est == VALV_NVS_ABIERTA) ? VALV_DETENIDA_ABIERTA : VALV_DETENIDA_INDEFINIDA;
+  // En la v2.20 ese hueco del bloque guardaba otra cosa, sin uso
+  bool estrenaPid = prefs.getInt("pidV", 0) != 1;
+  int g = prefs.getInt("pidG", 0);
+  gananciaRiego = g <= 0 ? 0 : clampf(g / 1000.0f, GANANCIA_MIN, GANANCIA_MAX);
+  esperaRiegoMs = (unsigned long)clampi(prefs.getInt("pidT", 1200), ESPERA_MIN_MS / 1000, ESPERA_MAX_MS / 1000) * 1000UL;
+  diaRiego = prefs.getInt("pidDia", 0);
+  regadoHoySeg = clampi(prefs.getInt("pidSeg", 0), 0, 86400);
   int maxKmh  = clampi(prefs.getInt(CAMPOS_KMH[0].clave, CAMPOS_KMH[0].def), CAMPOS_KMH[0].lo, CAMPOS_KMH[0].hi);
   int histKmh = clampi(prefs.getInt(CAMPOS_KMH[1].clave, CAMPOS_KMH[1].def), CAMPOS_KMH[1].lo, CAMPOS_KMH[1].hi);
   for (const CampoFloat &a : CAMPOS_ANEM) {
@@ -683,6 +724,7 @@ void cargarConfig() {
   prefs.end();
 
   aplicarConfig(c);
+  if (estrenaPid) limiteDiarioMin = 30;
   // 20 + 5 s eran los valores de fabrica de v2.12, excesivos para 50 mm. Solo
   // se corrigen al migrar: elegidos en esta version, se respetan.
   if (!actual && !anterior && tiempoRecorrido == 20 && margenSeguridad == 5) {
@@ -697,7 +739,13 @@ void cargarConfig() {
   vientoMaxKmh  = cuadran ? maxKmh  : (int)lroundf(umbralVientoPuertas * KMH);
   vientoHistKmh = cuadran ? histKmh : (int)lroundf(histeresisViento * KMH);
   sanearConfig();
-  if (!actual) guardarConfig();
+  if (!actual || estrenaPid) {
+    bool ok = guardarConfig();
+    if (ok && estrenaPid && prefs.begin("config", false)) {
+      prefs.putInt("pidV", 1);
+      prefs.end();
+    }
+  }
 }
 
 bool guardarConfig() {
@@ -711,6 +759,18 @@ bool guardarConfig() {
   ok = ok && prefs.putBytes("cfg", &c, sizeof(c)) == sizeof(c);
   prefs.end();
   if (!ok) Serial.println("ERROR: no se pudo guardar la configuracion");
+  return ok;
+}
+
+// Lo aprendido y el agua gastada hoy: un corte de luz no regala otro cupo.
+bool guardarRiego() {
+  if (!prefs.begin("config", false)) return false;
+  bool ok = prefs.putInt("pidG", (int)(gananciaRiego * 1000)) > 0;
+  ok = prefs.putInt("pidT", (int)(esperaRiegoMs / 1000)) > 0 && ok;
+  ok = prefs.putInt("pidDia", diaRiego) > 0 && ok;
+  ok = prefs.putInt("pidSeg", regadoHoySeg) > 0 && ok;
+  prefs.end();
+  if (!ok) Serial.println("ERROR: no se pudo guardar el estado del riego");
   return ok;
 }
 
@@ -735,6 +795,11 @@ int leerHumedadSuelo() {
   int margen = (sueloDry - sueloWet) / 4;
   bool creible = raw <= sueloDry + margen && raw >= sueloWet - margen;
   if (creible) {
+    float fina = clampf((sueloDry - raw) * 100.0f / (sueloDry - sueloWet), 0, 100);
+    float dt = (millis() - ultimoSueloMs) / 1000.0f;
+    if (!humedadFinaLista || !sueloValido) humedadFina = fina;
+    else humedadFina += (fina - humedadFina) * dt / (20.0f + dt);   // filtro de 20 s
+    humedadFinaLista = true;
     sueloMalas = 0;
     sueloValido = true;
     ultimoSueloMs = millis();
@@ -773,14 +838,6 @@ float leerCorriente(int pin) {
 // ============================================================
 unsigned long tiempoMovValvulaMs() {
   return VALV_MANTENER_SENAL ? 1000UL : (unsigned long)duracionValvula * 1000UL;
-}
-
-// Seguridad del riego automatico: lo que dura el horario y 5 min mas. En
-// condiciones normales cierra antes el propio horario.
-int limiteRiegoMin() {
-  int dura = (offHora * 60 + offMin) - (onHora * 60 + onMin);
-  if (dura <= 0) dura += 24 * 60;
-  return dura + 5;
 }
 
 bool valvulaCerrando() {
@@ -866,12 +923,8 @@ void vigilarTiempoAgua() {
     return;
   }
   if (valvulaCerrando() || !aguaActiva) return;
-  if (millis() - aguaDesde >= (unsigned long)limiteRiegoMin() * 60000UL) {
-    Serial.printf("[RIEGO] limite de %d min con agua: cerrando y bloqueando\n", limiteRiegoMin());
-    riegoBloqueado = true;
-    ovRiego.flag = false;
-    solicitarCerrarValvula();
-  }
+  // Fin del pulso. Con agua y sin pulso en marcha tambien se cierra.
+  if (faseRiego != RIEGO_PULSO || millis() - aguaDesde >= pulsoMs) solicitarCerrarValvula();
 }
 
 void actualizarValvula() {
@@ -916,6 +969,132 @@ bool sueloFiable() {
   return sueloValido && millis() - ultimoSueloMs <= limite;
 }
 
+bool valvulaDandoAgua() {
+  return estadoValvula == VALV_DETENIDA_ABIERTA || estadoValvula == VALV_ABRIENDO ||
+         estadoValvula == VALV_PAUSA_ANTES_ABRIR;
+}
+
+int restoHoySeg() { return max(0, limiteDiarioMin * 60 - regadoHoySeg); }
+
+void riegoEsperar(bool aprender) {
+  faseRiego = RIEGO_ESPERA;
+  pulsoAprender = aprender;
+  pulsoFin = millis();
+}
+
+// En cada vuelta: detecta el final del pulso, lo cierre quien lo cierre.
+void vigilarPulso() {
+  if (riegoManual) {            // ese riego no sirve para aprender
+    if (faseRiego == RIEGO_PULSO) regadoHoySeg = max(0, regadoHoySeg - (int)((pulsoMs - min(pulsoMs, millis() - pulsoDesde)) / 1000));
+    riegoEsperar(false);
+    return;
+  }
+  if (faseRiego != RIEGO_PULSO || valvulaDandoAgua()) return;
+  pulsoRealMs = min(pulsoMs, millis() - pulsoDesde);
+  if (pulsoRealMs < pulsoMs) pulsoRecortado = true;
+  regadoHoySeg = max(0, regadoHoySeg - (int)((pulsoMs - pulsoRealMs) / 1000));
+  riegoEsperar(pulsoRealMs >= PULSO_MIN_MS / 2);
+  guardarRiego();
+}
+
+// Ajusta el modelo con lo que ha subido la humedad en el ultimo pulso.
+void aprenderRiego() {
+  float minutos = pulsoRealMs / 60000.0f;
+  // Con el maximo: mientras se espera, la tierra ya se esta secando
+  float subida = max(humedadFina, pulsoHumMax) - pulsoHumIni;
+  if (pulsoHumMax - pulsoHumIni >= SUBIDA_VISIBLE) {
+    riegosSinRespuesta = 0;
+    minutosSinRespuesta = 0;
+    // En subidas pequenas pesan demasiado el ruido y la evaporacion
+    if (pulsoHumMax < 99 && (gananciaRiego == 0 || subida >= 2 * SUBIDA_VISIBLE)) {
+      float medida = subida / minutos;
+      // Cada riego corrige una parte: una medida rara no cambia el modelo de golpe
+      if (gananciaRiego == 0) gananciaRiego = medida;
+      else gananciaRiego += 0.3f * (clampf(medida, gananciaRiego / 2.5f, gananciaRiego * 2.5f) - gananciaRiego);
+      gananciaRiego = clampf(gananciaRiego, GANANCIA_MIN, GANANCIA_MAX);
+      long tardo = (long)(pulsoMaxEn - pulsoFin);   // negativo: se asento regando
+      float objetivo = clampf(tardo * 1.2f, ESPERA_MIN_MS, ESPERA_MAX_MS);
+      esperaRiegoMs = (unsigned long)(esperaRiegoMs + 0.3f * (objetivo - (float)esperaRiegoMs));
+    }
+  } else if (gananciaRiego == 0 || gananciaRiego * minutos >= 3 * SUBIDA_VISIBLE) {
+    // Se esperaba notarlo y no se ha notado
+    gananciaRiego = gananciaRiego == 0 ? 0 : max(GANANCIA_MIN, gananciaRiego / 2);
+    minutosSinRespuesta += minutos;
+    if (++riegosSinRespuesta >= 3 && minutosSinRespuesta >= 5) {
+      riegoBloqueado = true;
+      Serial.println("[RIEGO] el sensor no nota el agua: automatico bloqueado");
+    }
+  }
+  Serial.printf("[RIEGO] %.1f min: %.1f -> %.1f %%. Aprendido: %.2f %%/min, espera %d min\n",
+                minutos, pulsoHumIni, humedadFina, gananciaRiego, (int)(esperaRiegoMs / 60000UL));
+  guardarRiego();
+}
+
+// Con cada lectura del suelo: sigue la respuesta y decide cuando se ha asentado.
+void observarRiego() {
+  static unsigned long muestraEn = 0;
+  static float muestra = 0;
+  static bool hayMuestra = false;
+  if (!sueloFiable()) {
+    pulsoAprender = false;
+    hayMuestra = false;
+    pidTendencia = 0;
+    return;
+  }
+  unsigned long ahora = millis();
+  if (!hayMuestra || ahora - muestraEn >= 5UL * 60000UL) {
+    pidTendencia = hayMuestra ? (humedadFina - muestra) * 3600000.0f / (ahora - muestraEn) : 0;
+    muestra = humedadFina;
+    muestraEn = ahora;
+    hayMuestra = true;
+  }
+  if (faseRiego == RIEGO_REPOSO) return;
+  if (humedadFina > pulsoHumMax + 0.3f) {
+    pulsoHumMax = humedadFina;
+    pulsoMaxEn = ahora;
+  }
+  if (faseRiego != RIEGO_ESPERA || ahora - pulsoFin < esperaRiegoMs) return;
+  if (pulsoAprender && ahora - pulsoFin < ESPERA_MAX_MS) {
+    bool visto = pulsoHumMax - pulsoHumIni >= SUBIDA_VISIBLE;
+    unsigned long quieto = esperaRiegoMs / 3;
+    if (visto && ahora - pulsoMaxEn < quieto) return;    // aun sube
+    bool debiaVerse = gananciaRiego == 0 || gananciaRiego * pulsoRealMs / 60000.0f >= 3 * SUBIDA_VISIBLE;
+    if (!visto && debiaVerse) return;                    // puede ser lento
+  }
+  if (pulsoAprender) {
+    aprenderRiego();
+    // El integral corrige lo que falta siempre (evaporacion, drenaje). No crece
+    // si al pulso le faltaron minutos: no seria culpa del calculo.
+    float error = umbralHumedad - humedadFina;
+    if (error < 0 || !pulsoRecortado) pidIntegral = clampf(pidIntegral + PID_I * error, 0, PID_I_MAX);
+  }
+  faseRiego = RIEGO_REPOSO;
+}
+
+// Milisegundos de agua que tocan ahora; 0 = no regar.
+unsigned long calcularPulso() {
+  if (pidObjetivo != umbralHumedad) {
+    pidObjetivo = umbralHumedad;
+    pidIntegral = 0;
+  }
+  float error = umbralHumedad - humedadFina;
+  if (error < PID_BANDA) return 0;
+  float minutos;
+  if (gananciaRiego == 0) {
+    minutos = 2 << min(riegosSinRespuesta, 2);   // pulsos de prueba: 2, 4 y 8 min
+  } else {
+    float derivada = clampf(-PID_D * pidTendencia * (esperaRiegoMs / 3600000.0f), -3, 3);
+    minutos = (PID_P * error + pidIntegral + derivada) / gananciaRiego;
+  }
+  float ms = minutos * 60000.0f;
+  if (ms < PULSO_MIN_MS) return 0;
+  float tope = min((float)PULSO_MAX_MS, restoHoySeg() * 1000.0f);
+  if (gananciaRiego > 0) tope = min(tope, max((float)PULSO_MIN_MS, PULSO_SUBE_MAX / gananciaRiego * 60000.0f));
+  pulsoRecortado = ms > tope;
+  if (pulsoRecortado) ms = tope;
+  return ms < PULSO_MIN_MS ? 0 : (unsigned long)ms;
+}
+
 void checkRiego() {
   if (riegoManual || overrideActivo(ovRiego)) return;
 
@@ -932,26 +1111,70 @@ void checkRiego() {
     return;
   }
 
+  int hoy = (now.year() * 100 + now.month()) * 100 + now.day();
+  if (hoy != diaRiego) {
+    diaRiego = hoy;
+    regadoHoySeg = 0;
+  }
+  // Tras reiniciar no se sabe si el ultimo riego de hoy ya ha llegado al sensor
+  if (!diaRiegoVisto && regadoHoySeg > 0 && faseRiego == RIEGO_REPOSO) riegoEsperar(false);
+  diaRiegoVisto = true;
+
   int minActual = now.hour() * 60 + now.minute();
-  bool dentro = enFranja(onHora, onMin, offHora, offMin, minActual);
-
-  bool abierta = (estadoValvula == VALV_DETENIDA_ABIERTA || estadoValvula == VALV_ABRIENDO);
-
-  if (!dentro) {
-    riegoBloqueado = false;   // la siguiente franja empieza limpia
+  if (!enFranja(onHora, onMin, offHora, offMin, minActual)) {
+    riegoBloqueado = false;   // la siguiente franja hace otro intento
     solicitarCerrarValvula();
     return;
   }
-  if (riegoBloqueado) return;
   if (!sueloFiable()) {       // sin medida no se sabe cuando parar
     solicitarCerrarValvula();
     return;
   }
-  if (!abierta && humedadActual < (umbralHumedad - histeresisHumedad)) {
-    solicitarAbrirValvula();
-  } else if (abierta && humedadActual > (umbralHumedad + histeresisHumedad)) {
-    solicitarCerrarValvula();
+  if (faseRiego == RIEGO_PULSO) {
+    if (humedadFina >= umbralHumedad) solicitarCerrarValvula();   // ya ha llegado
+    return;
   }
+  if (valvulaDandoAgua()) {
+    solicitarCerrarValvula();
+    return;
+  }
+  if (riegoBloqueado || faseRiego != RIEGO_REPOSO) return;
+
+  unsigned long ms = calcularPulso();
+  if (ms == 0) return;
+  // El gasto se apunta antes de abrir, por si se va la luz a mitad
+  int antes = regadoHoySeg;
+  regadoHoySeg += (int)(ms / 1000);
+  pulsoMs = ms;
+  if (!guardarRiego() || !solicitarAbrirValvula()) {
+    regadoHoySeg = antes;
+    return;
+  }
+  Serial.printf("[RIEGO] pulso de %d s (humedad %.1f, objetivo %d)\n", (int)(ms / 1000), humedadFina, umbralHumedad);
+  pulsoDesde = pulsoMaxEn = millis();
+  pulsoHumIni = pulsoHumMax = humedadFina;
+  faseRiego = RIEGO_PULSO;
+}
+
+int pulsoRestaSeg() {
+  return faseRiego == RIEGO_PULSO ? (int)((pulsoMs - min(pulsoMs, millis() - pulsoDesde)) / 1000) : 0;
+}
+
+// Que esta haciendo el riego automatico, para la web. Sin comillas.
+String riegoTxt() {
+  if (riegoManual) return "";
+  if (faseRiego == RIEGO_PULSO) {
+    return "Regando: quedan " + String(pulsoRestaSeg()) + " s";
+  }
+  if (faseRiego == RIEGO_ESPERA) return "Esperando a que el agua llegue al sensor";
+  return "";
+}
+
+String riegoAprendidoTxt() {
+  String t = "Hoy ha regado " + String(max(0, regadoHoySeg - pulsoRestaSeg()) / 60.0f, 1) + " de " + String(limiteDiarioMin) + " min. ";
+  if (gananciaRiego == 0) return t + "Todavía está aprendiendo cómo responde la tierra.";
+  return t + "Ha aprendido que la humedad sube " + String(gananciaRiego, 1) + " % por minuto de agua y que hay que esperar " +
+         String((int)((esperaRiegoMs + 30000UL) / 60000UL)) + " min para notarlo.";
 }
 
 // ============================================================
@@ -1830,8 +2053,10 @@ input[type=number]{width:80px}
 <div class="row">Apagado: <input type="number" name="offH" min="0" max="23" value="%OFFH%"> :
 <input type="number" name="offM" min="0" max="59" value="%OFFM%"></div>
 <small>Si encendido y apagado son iguales, el riego por horario queda desactivado.</small>
-<div class="row">Umbral humedad (%): <input type="number" name="uHum" min="0" max="98" value="%UHUM%"></div>
-<div class="row">Histéresis humedad (%): <input type="number" name="hHum" min="0" max="20" value="%HHUM%"></div>
+<div class="row">Humedad objetivo (%): <input type="number" name="uHum" min="0" max="98" value="%UHUM%"></div>
+<small>Dentro del horario, si la tierra está por debajo, riega unos minutos, espera a que el agua llegue al sensor y vuelve a calcular. Aprende solo cuánto regar. Deja un horario de varias horas.</small>
+<div class="row">Límite de riego automático al día (min): <input type="number" name="maxD" min="1" max="720" value="%MAXD%"></div>
+<small id="riegoInfo"></small>
 <div class="row">Tiempo máximo abierta a mano (min): <input type="number" name="tMan" min="1" max="720" value="%TMAN%"></div>
 <small>Si abres la válvula a mano, se cierra sola al pasar este tiempo o cuando pulses «Cerrar válvula».</small>
 </div>
@@ -2056,7 +2281,9 @@ function avisosDe(d){
   if (d.valvDesc) l.push({err:true, t:'Posición de la válvula desconocida',
     d:'Puede estar pasando agua. Pulsa «Cerrar válvula» para asegurarte.'});
   if (d.riegoBloq) l.push({err:true, t:'Riego automático bloqueado',
-    d:'El riego ha durado más que el horario programado. Comprueba la hora del sistema. Se reactiva en el horario siguiente o al abrir la válvula a mano.'});
+    d:'Se ha regado varias veces y la humedad no sube. Comprueba que sale agua y que el sensor está clavado en la tierra. Lo volverá a intentar en el horario siguiente, o si abres la válvula a mano.'});
+  if (d.riegoTope) l.push({t:'Límite de riego de hoy alcanzado',
+    d:'La tierra sigue por debajo de la humedad objetivo. Si hace falta más agua, sube el límite diario en Riego.'});
   if (d.vientoAlto) l.push({t:'Viento fuerte (máximo ' + d.vientoMax + ' km/h)',
     d:'No se pueden abrir las puertas hasta que baje de ' + d.vientoBaja + ' km/h.'});
   if (!d.vientoOK) l.push({t:'Sin medida de viento', d:'Las puertas no se abren hasta tenerla. Al encender tarda unos segundos.'});
@@ -2096,6 +2323,7 @@ function actualizar(){
     el('temp').innerText = (d.tempOK ? d.temp : '--') + '°C';
     el('humAmb').innerText = (d.humOK ? d.humAmb : '--') + '%';
     el('valvula').innerText = d.valvula;
+    el('riegoInfo').innerText = d.riegoInfo;
     el('puertas').innerText = d.puertas;
     el('puertas').className = d.puertas.startsWith('ERROR') ? 'val mal' : 'val';
     el('calib').innerText = d.calibMsg;
@@ -2105,6 +2333,7 @@ function actualizar(){
     var m = '';
     if (d.manualAbierta > 0) m += '💧 Válvula abierta a mano: se cierra en ' +
       (d.manualAbierta > 60 ? Math.ceil(d.manualAbierta / 60) + ' min ' : d.manualAbierta + ' s ');
+    if (d.riegoTxt) m += '💧 ' + d.riegoTxt + ' ';
     if (d.manualRiego > 0) m += '🖐️ Riego automático en pausa (' + d.manualRiego + ' s) ';
     if (d.manualPuertas > 0) m += '🖐️ Puertas automáticas en pausa (' + d.manualPuertas + ' s) ';
     if (d.cierreTemp > 0) m += '⏳ Cierre temporal en ' + d.cierreTemp + 's';
@@ -2283,7 +2512,7 @@ actualizar();
   h.replace("%OFFH%", String(offHora));
   h.replace("%OFFM%", String(offMin));
   h.replace("%UHUM%", String(umbralHumedad));
-  h.replace("%HHUM%", String(histeresisHumedad));
+  h.replace("%MAXD%", String(limiteDiarioMin));
   h.replace("%TMAN%", String(tiempoManualMin));
 
   h.replace("%UTEMP%",   String(umbralTemperatura));
@@ -2544,6 +2773,10 @@ void handleDatos() {
   json += "\"calib\":" + String(recorridoCerrarMs > 0 ? "true" : "false") + ",";
   json += "\"valvDesc\":" + String(estadoValvula == VALV_DETENIDA_INDEFINIDA ? "true" : "false") + ",";
   json += "\"riegoBloq\":" + String(riegoBloqueado ? "true" : "false") + ",";
+  json += "\"riegoTope\":" + String(restoHoySeg() * 1000UL < PULSO_MIN_MS && faseRiego != RIEGO_PULSO && sueloFiable() &&
+                                       umbralHumedad - humedadFina >= PID_BANDA ? "true" : "false") + ",";
+  json += "\"riegoTxt\":\"" + riegoTxt() + "\",";
+  json += "\"riegoInfo\":\"" + riegoAprendidoTxt() + "\",";
   json += "\"puertas\":\"" + estadoPuertasTxt() + "\",";
   json += "\"avisoT\":\"" + avisoPuertasTitulo() + "\",";
   json += "\"avisoD\":\"" + avisoPuertasDetalle() + "\",";
@@ -2578,6 +2811,8 @@ void handleManual() {
   else if (accion == "cerrarValvula")  { terminarManualValvula(); }
   else if (accion == "abrirValvula") {
     riegoBloqueado = false;
+    riegosSinRespuesta = 0;
+    minutosSinRespuesta = 0;
     if (valvulaCerrando() || estadoValvula == VALV_DETENIDA_INDEFINIDA) aguaActiva = false;  // nuevo plazo
     if (!solicitarAbrirValvula()) {
       responder(500, "text/plain", "No se abre la válvula: no se pudo guardar su estado en la memoria. Inténtalo de nuevo.");
@@ -2682,7 +2917,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.27 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.28 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
@@ -2780,6 +3015,7 @@ void cicloControl() {
   muestrearViento();
   actualizarValvula();
   vigilarTiempoAgua();
+  vigilarPulso();
   actualizarPuertas();
   actualizarCalibracion();
   aplicarProteccionViento();
@@ -2793,6 +3029,7 @@ void cicloControl() {
     ultimaLecturaSens = ahora;
 
     humedadActual = leerHumedadSuelo();
+    observarRiego();
 
     float t = sht31.readTemperature();
     float h = sht31.readHumidity();
