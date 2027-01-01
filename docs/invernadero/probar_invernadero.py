@@ -54,8 +54,6 @@ void xSemaphoreGive(int*){assert(cogido); cogido=0;}
 void vTaskDelay(int){assert(!cogido);}
 int xTaskCreatePinnedToCore(void(*)(void*),const char*,int,void*,int,void*,int){return pdPASS;}
 struct { void restart(){exit(9);} } ESP;
-#define NOMBRE_WIFI "prueba"
-#define CLAVE_WIFI "clave-wifi-prueba"
 #define USUARIO_WEB "usuario"
 #define CLAVE_WEB "clave-web-prueba"
 struct WebServer {
