@@ -1,7 +1,12 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.19 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.20 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.20:
+//   - Fuera de la web dos ajustes de la valvula que sobraban: el tiempo de
+//     recorrido (con rele es inmediato) y el maximo seguido con agua, que
+//     ahora es la duracion del horario de riego mas 5 min.
 //
 //   CAMBIOS v2.19:
 //   - Valvula abierta a mano: se cierra al ordenarlo o al pasar el tiempo
@@ -165,8 +170,8 @@ void puertasParar();
 // ============================================================
 int onHora = 10, onMin = 0;
 int offHora = 11, offMin = 0;
-int duracionValvula    = 20;
-int maxRiegoMin        = 120;  // riego automatico: tiempo maximo seguido con agua
+int duracionValvula    = 20;   // solo para valvulas motorizadas (ver VALV_MANTENER_SENAL)
+int maxRiegoMin        = 120;  // sin uso: conserva el formato de la configuracion guardada
 int tiempoManualMin    = 30;   // valvula abierta a mano: se cierra al pasar este tiempo
 int umbralHumedad      = 40;
 int histeresisHumedad  = 5;
@@ -219,7 +224,7 @@ struct CampoFloat { const char* clave; float* valor; float def, lo, hi; };
 const CampoInt CAMPOS_INT[] = {
   {"onH", &onHora, 10, 0, 23, true},             {"onM", &onMin, 0, 0, 59, true},
   {"offH", &offHora, 11, 0, 23, true},           {"offM", &offMin, 0, 0, 59, true},
-  {"durV", &duracionValvula, 20, 1, 120, true},  {"maxR", &maxRiegoMin, 120, 1, 720, true},
+  {"durV", &duracionValvula, 20, 1, 120, false},  {"maxR", &maxRiegoMin, 120, 1, 720, false},
   {"uHum", &umbralHumedad, 40, 0, 98, true},     {"hHum", &histeresisHumedad, 5, 0, 20, true},
   {"uTemp", &umbralTemperatura, 28, 0, 50, true}, {"hTemp", &histeresisTemp, 2, 0, 10, true},
   {"uViento", &umbralVientoPuertas, 15, 0, 50, true}, {"hVien", &histeresisViento, 3, 0, 20, true},
@@ -700,6 +705,18 @@ float leerCorriente(int pin) {
 // ============================================================
 //   VÁLVULA DE RIEGO
 // ============================================================
+unsigned long tiempoMovValvulaMs() {
+  return VALV_MANTENER_SENAL ? 1000UL : (unsigned long)duracionValvula * 1000UL;
+}
+
+// Seguridad del riego automatico: lo que dura el horario y 5 min mas. En
+// condiciones normales cierra antes el propio horario.
+int limiteRiegoMin() {
+  int dura = (offHora * 60 + offMin) - (onHora * 60 + onMin);
+  if (dura <= 0) dura += 24 * 60;
+  return dura + 5;
+}
+
 bool valvulaCerrando() {
   return estadoValvula == VALV_CERRANDO || estadoValvula == VALV_PAUSA_ANTES_CERRAR;
 }
@@ -759,7 +776,7 @@ void solicitarDetenerValvula() {
 void terminarManualValvula() {
   riegoManual = false;
   forzarCierreValvula();
-  activarOverrideMs(ovRiego, (unsigned long)(manualOverrideSeg + duracionValvula) * 1000UL);
+  activarOverrideMs(ovRiego, (unsigned long)manualOverrideSeg * 1000UL + tiempoMovValvulaMs());
 }
 
 // Segundos que faltan para cerrar la valvula abierta a mano (0 = no aplica).
@@ -783,19 +800,12 @@ void vigilarTiempoAgua() {
     return;
   }
   if (valvulaCerrando() || !aguaActiva) return;
-  if (millis() - aguaDesde >= (unsigned long)maxRiegoMin * 60000UL) {
-    Serial.printf("[RIEGO] limite de %d min con agua: cerrando y bloqueando\n", maxRiegoMin);
+  if (millis() - aguaDesde >= (unsigned long)limiteRiegoMin() * 60000UL) {
+    Serial.printf("[RIEGO] limite de %d min con agua: cerrando y bloqueando\n", limiteRiegoMin());
     riegoBloqueado = true;
     ovRiego.flag = false;
     solicitarCerrarValvula();
   }
-}
-
-// Segundos que faltan para dar por terminado el movimiento (0 = parada).
-int valvulaRestaSeg() {
-  if (estadoValvula != VALV_ABRIENDO && estadoValvula != VALV_CERRANDO) return 0;
-  unsigned long t = millis() - inicioMovValvula;
-  return t >= duracionMovValvulaMs ? 0 : (int)((duracionMovValvulaMs - t + 999) / 1000);
 }
 
 void actualizarValvula() {
@@ -819,7 +829,7 @@ void actualizarValvula() {
       if (t >= DEAD_TIME_VALV) {
         digitalWrite(MOSFET_ABRIR, HIGH);
         estadoValvula = VALV_ABRIENDO;
-        duracionMovValvulaMs = (unsigned long)duracionValvula * 1000UL;
+        duracionMovValvulaMs = tiempoMovValvulaMs();
         inicioMovValvula = millis();
       }
       break;
@@ -827,7 +837,7 @@ void actualizarValvula() {
       if (t >= DEAD_TIME_VALV) {
         digitalWrite(MOSFET_CERRAR, HIGH);
         estadoValvula = VALV_CERRANDO;
-        duracionMovValvulaMs = (unsigned long)duracionValvula * 1000UL;
+        duracionMovValvulaMs = tiempoMovValvulaMs();
         inicioMovValvula = millis();
       }
       break;
@@ -1690,7 +1700,7 @@ input[type=number]{width:80px}
   <div><div class="lbl">Viento</div><div class="val" id="viento">-- m/s</div><div class="lbl" style="font-size:11px" id="vientoF"></div></div>
   <div><div class="lbl">Temp amb.</div><div class="val" id="temp">--°C</div><div class="lbl" style="font-size:11px" id="tempF"></div></div>
   <div><div class="lbl">Hum. amb.</div><div class="val" id="humAmb">--%</div></div>
-  <div><div class="lbl">Válvula</div><div class="val" id="valvula">--</div><div class="lbl" style="font-size:11px" id="valvResta"></div></div>
+  <div><div class="lbl">Válvula</div><div class="val" id="valvula">--</div></div>
   <div><div class="lbl">Puertas</div><div class="val" id="puertas">--</div><div class="lbl" style="font-size:11px" id="franjaTxt"></div><div class="lbl" style="font-size:11px" id="maniobra"></div></div>
   <div><div class="lbl">Corriente</div><div class="val" id="corr">-- A</div><div class="lbl" style="font-size:11px" id="ciclo"></div></div>
 </div>
@@ -1730,10 +1740,6 @@ input[type=number]{width:80px}
 <small>Si encendido y apagado son iguales, el riego por horario queda desactivado.</small>
 <div class="row">Umbral humedad (%): <input type="number" name="uHum" min="0" max="98" value="%UHUM%"></div>
 <div class="row">Histéresis humedad (%): <input type="number" name="hHum" min="0" max="20" value="%HHUM%"></div>
-<div class="row">Tiempo que tarda la válvula en abrir o cerrar (s): <input type="number" name="durV" min="1" max="120" value="%DURV%"></div>
-<small>No es el tiempo de riego.</small>
-<div class="row">Máximo seguido con agua (min): <input type="number" name="maxR" min="1" max="720" value="%MAXR%"></div>
-<small>Seguridad del riego automático: al alcanzar este límite la válvula se cierra y espera al horario siguiente.</small>
 <div class="row">Tiempo máximo abierta a mano (min): <input type="number" name="tMan" min="1" max="720" value="%TMAN%"></div>
 <small>Si abres la válvula a mano, se cierra sola al pasar este tiempo o cuando pulses «Cerrar válvula».</small>
 </div>
@@ -1892,7 +1898,7 @@ function avisosDe(d){
   if (d.valvDesc) l.push({err:true, t:'Posición de la válvula desconocida',
     d:'Puede estar pasando agua. Pulsa «Cerrar válvula» para asegurarte.'});
   if (d.riegoBloq) l.push({err:true, t:'Riego automático bloqueado',
-    d:'Se alcanzó el tiempo máximo seguido con agua. Revisa el riego y el sensor de suelo. Se reactiva en la siguiente franja o al pulsar «Abrir válvula».'});
+    d:'El riego ha durado más que el horario programado. Comprueba la hora del sistema. Se reactiva en el horario siguiente o al abrir la válvula a mano.'});
   if (d.vientoAlto) l.push({t:'Viento fuerte (máximo ' + d.vientoMax + ' m/s)',
     d:'No se pueden abrir las puertas hasta que baje de ' + d.vientoBaja + ' m/s.'});
   if (!d.vientoOK) l.push({t:'Sin medida de viento', d:'Las puertas no se abren hasta tenerla. Al encender tarda unos segundos.'});
@@ -1929,7 +1935,6 @@ function actualizar(){
     el('temp').innerText = (d.tempOK ? d.temp : '--') + '°C';
     el('humAmb').innerText = (d.humOK ? d.humAmb : '--') + '%';
     el('valvula').innerText = d.valvula;
-    el('valvResta').innerText = d.valvResta > 0 ? 'termina en ' + d.valvResta + ' s' : '';
     el('puertas').innerText = d.puertas;
     el('puertas').className = d.puertas.startsWith('ERROR') ? 'val mal' : 'val';
     el('calib').innerText = d.calibMsg;
@@ -1976,8 +1981,6 @@ actualizar();
   h.replace("%OFFM%", String(offMin));
   h.replace("%UHUM%", String(umbralHumedad));
   h.replace("%HHUM%", String(histeresisHumedad));
-  h.replace("%DURV%", String(duracionValvula));
-  h.replace("%MAXR%", String(maxRiegoMin));
   h.replace("%TMAN%", String(tiempoManualMin));
 
   h.replace("%UTEMP%",   String(umbralTemperatura));
@@ -2217,7 +2220,6 @@ void handleDatos() {
   json += "\"tempF\":" + String(temperaturaFiltrada, 1) + ",";
   json += "\"humAmb\":" + String(humedadAmbiente, 0) + ",";
   json += "\"valvula\":\"" + estadoValvulaTxt() + "\",";
-  json += "\"valvResta\":" + String(valvulaRestaSeg()) + ",";
   json += "\"calib\":" + String(recorridoCerrarMs > 0 ? "true" : "false") + ",";
   json += "\"valvDesc\":" + String(estadoValvula == VALV_DETENIDA_INDEFINIDA ? "true" : "false") + ",";
   json += "\"riegoBloq\":" + String(riegoBloqueado ? "true" : "false") + ",";
@@ -2353,7 +2355,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.19 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.20 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {

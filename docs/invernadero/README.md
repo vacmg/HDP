@@ -21,7 +21,7 @@ Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Est�
 | 01 | Parar puertas o válvula funciona siempre. La válvula es independiente de la calibración. Un toque de pulsador detiene la calibración. Tras parar, solo «Cerrar puertas», una pulsación larga o una nueva calibración reanudan el movimiento. |
 | 02 | La sobrecorriente se vigila desde los 200 ms, también en la rampa: 700 ms con los valores iniciales, frente a 1400 ms. Los atascos se cuentan por objetivo y, agotados los reintentos, el bloqueo dura hasta la orden de una persona o un reinicio. |
 | 03 | Con posición desconocida se cierra, se abre unos 2 s para comprobar que hay consumo y se vuelve a cerrar. Un cierre que no dura lo previsto se comprueba igual. Con viento alto, la apertura breve espera. |
-| 04 | Al arrancar la válvula se cierra siempre. Sin hora fiable no hay riego automático, que además tiene un máximo seguido con agua (120 min de fábrica). Desde la v2.19, abierta a mano se cierra al ordenarlo o al pasar un tiempo configurable (30 min de fábrica). |
+| 04 | Al arrancar la válvula se cierra siempre. Sin hora fiable no hay riego automático, que además tiene un máximo seguido con agua: lo que dura el horario y 5 min más. Desde la v2.19, abierta a mano se cierra al ordenarlo o al pasar un tiempo configurable (30 min de fábrica). |
 | 05 | El riego automático exige una lectura de suelo reciente y dentro de lo calibrado. Si deja de haberla, cierra. Se rechazan umbrales inalcanzables y calibraciones sin margen. |
 | 06 | Ya no se graba la hora de compilación. El ajuste web se relee antes de darlo por bueno y cada minuto se comprueba que el reloj avanza. |
 | 07 | Corregido en la v2.15: toda inversión respeta 300 ms desde que se cortó el motor. |
@@ -47,7 +47,7 @@ python3 docs/invernadero/probar_invernadero.py
 3. Probar «Parar puertas» en cada sentido y durante la calibración.
 4. Simular un atasco con un obstáculo blando, nunca con personas, y medir el tiempo hasta el corte.
 5. Cortar la alimentación con la válvula a medio abrir y comprobar que cierra al volver.
-6. Revisar «Máximo seguido con agua» si la franja de riego supera los 120 min.
+6. Ajustar «Tiempo máximo abierta a mano».
 7. Comprobar la hora y ajustarla. Una hora provisional grabada por la v2.14 puede seguir pareciendo válida.
 8. Girar el anemómetro y ver que cambia el viento. Desconectar la sonda de suelo y ver si el panel lo detecta.
 9. Con las puertas en marcha y varios móviles conectados, anotar el «ciclo máx.» del panel: debe quedar muy por debajo del tiempo de atasco (500 ms de fábrica).
