@@ -1,13 +1,39 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.22 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.28 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
 //
-//   CAMBIOS v2.22:
+//   CAMBIOS v2.28:
 //   - Riego automatico con PID por pulsos en vez de histeresis: riega unos
 //     minutos, espera a ver el efecto en el sensor y vuelve a calcular.
 //     Aprende solo cuanto sube la humedad por minuto y cuanto tarda.
 //   - Limite de agua al dia configurable, y bloqueo si el riego no se nota.
+//
+//   CAMBIOS v2.27:
+//   - El anemometro se lee por VOLTAJE (sale de 0 a 3,8 V), no por pulsos:
+//     desde la v2.14 o antes se contaban pulsos que ese sensor no da.
+//     Cada segundo se promedian muchas lecturas, asi que sirve igual si la
+//     salida es continua o alterna. El asistente de calibracion es nuevo.
+//     OJO: 3,8 V es mas de lo que admite el ESP32: necesita un divisor.
+//
+//   CAMBIOS v2.26:
+//   - La comprobacion del cierre (abrir un poco y volver a cerrar) se hace
+//     siempre igual, tambien con viento fuerte.
+//
+//   CAMBIOS v2.24:
+//   - La web muestra y pide el viento en km/h. Por dentro se sigue midiendo
+//     en m/s, y la configuracion guardada sirve tambien para versiones
+//     anteriores.
+//
+//   CAMBIOS v2.23:
+//   - Asistente web para calibrar el anemometro: comprueba los pulsos por
+//     vuelta y calcula los m/s por Hz comparando con otro anemometro, con el
+//     dato del fabricante o con el tamano de las cazoletas.
+//
+//   CAMBIOS v2.21:
+//   - Al arrancar, cuando las puertas terminan de comprobar que estan
+//     cerradas, se abren una vez como con el pulsador: apertura temporal,
+//     cierre y vuelta al automatico. Con viento fuerte o error no se abren.
 //
 //   CAMBIOS v2.20:
 //   - Fuera de la web dos ajustes de la valvula que sobraban: el tiempo de
@@ -141,7 +167,7 @@ const int BTS_REN  = 12;
 const int BTS_LEN  = 13;
 
 const int PIN_SUELO      = 1;    // ADC1_CH0
-const int PIN_ANEMOMETRO = 2;    // reed switch, INPUT_PULLUP
+const int PIN_ANEMOMETRO = 2;    // ADC1_CH1, voltaje (con divisor: maximo 3,3 V)
 const int PIN_R_IS       = 4;    // ADC1_CH3
 const int PIN_L_IS       = 5;    // ADC1_CH4
 
@@ -184,8 +210,10 @@ int histeresisHumedad  = 5;    // sin uso con PID: se conserva para poder volver
 
 int umbralTemperatura   = 28;
 int histeresisTemp      = 2;
-int umbralVientoPuertas = 15;
-int histeresisViento    = 3;
+int vientoMaxKmh        = 54;
+int vientoHistKmh       = 11;
+int umbralVientoPuertas = 15;  // los dos anteriores en m/s enteros: solo para el bloque
+int histeresisViento    = 3;   // guardado, que tambien leen las versiones anteriores
 int minTempMovSeg       = 180;
 int tiempoRecorrido     = 6;   // valor inicial para actuador 50 mm
 int margenSeguridad     = 3;   // timeout total inicial: 9 s
@@ -206,8 +234,13 @@ int manualOverrideSeg = 120;
 
 int   sueloDry = 4095;
 int   sueloWet = 1200;
-float mpsPorHz  = 0.0875;
+float mpsPorHz  = 0.0875;      // estos dos, sin uso: conservan el formato guardado
 float offsetMps = 0.0;
+float kmhPorVoltio = 0;        // en el pin; 0 = sin calibrar
+float anemCeroV    = 0;        // voltios con las cazoletas quietas
+// Sin calibrar se supone 3,8 V = 60 m/s, el rango mas alto de sensores
+// parecidos: si se equivoca, marca de mas y cierra antes.
+const float KMH_POR_VOLTIO_PROVISIONAL = 57;
 int   vientoSuavizado = 30;
 
 int intervaloCheckRiego   = 5000;
@@ -225,7 +258,12 @@ const unsigned long PULSADOR_LARGO_MS = 5000;
 // Unica descripcion de cada ajuste: la usan la carga, el guardado y la web.
 // La clave es a la vez el nombre del campo del formulario. web=false: interno.
 struct CampoInt   { const char* clave; int* valor;   int def, lo, hi; bool web; };
-struct CampoFloat { const char* clave; float* valor; float def, lo, hi; };
+// La web puede usar otro nombre y otra unidad: valor en la web = valor * escala.
+struct CampoFloat {
+  const char* clave; float* valor; float def, lo, hi;
+  const char* web; float escala;
+};
+const float KMH = 3.6f;   // km/h por cada m/s
 
 const CampoInt CAMPOS_INT[] = {
   {"onH", &onHora, 10, 0, 23, true},             {"onM", &onMin, 0, 0, 59, true},
@@ -233,7 +271,7 @@ const CampoInt CAMPOS_INT[] = {
   {"durV", &duracionValvula, 20, 1, 120, false},  {"maxD", &limiteDiarioMin, 30, 1, 720, true},
   {"uHum", &umbralHumedad, 40, 0, 98, true},     {"hHum", &histeresisHumedad, 5, 0, 20, false},
   {"uTemp", &umbralTemperatura, 28, 0, 50, true}, {"hTemp", &histeresisTemp, 2, 0, 10, true},
-  {"uViento", &umbralVientoPuertas, 15, 0, 50, true}, {"hVien", &histeresisViento, 3, 0, 20, true},
+  {"uViento", &umbralVientoPuertas, 15, 0, 50, false}, {"hVien", &histeresisViento, 3, 0, 20, false},
   {"minT", &minTempMovSeg, 180, 30, 3600, true},
   {"tRec", &tiempoRecorrido, 6, 1, 120, true},   {"mSeg", &margenSeguridad, 3, 0, 30, true},
   {"velP", &velocidadPuertas, 200, 50, 255, true}, {"rampP", &rampaMs, 400, 0, 5000, true},
@@ -249,9 +287,21 @@ const CampoInt CAMPOS_INT[] = {
   {"tMan", &tiempoManualMin, 30, 1, 720, true},
 };
 const CampoFloat CAMPOS_FLOAT[] = {
-  {"vAmp", &voltsPorAmp, 0.085f, 0.001f, 1.0f},  {"cMin", &corrienteMinima, 0.3f, 0.05f, 5.0f},
-  {"cAtas", &corrienteAtasco, 6.0f, 1.0f, 30.0f},
-  {"vMps", &mpsPorHz, 0.0875f, 0.001f, 10.0f},   {"vOff", &offsetMps, 0.0f, -10.0f, 10.0f},
+  {"vAmp", &voltsPorAmp, 0.085f, 0.001f, 1.0f, "vAmp", 1},
+  {"cMin", &corrienteMinima, 0.3f, 0.05f, 5.0f, "cMin", 1},
+  {"cAtas", &corrienteAtasco, 6.0f, 1.0f, 30.0f, "cAtas", 1},
+  {"vMps", &mpsPorHz, 0.0875f, 0.001f, 10.0f, NULL, 1},
+  {"vOff", &offsetMps, 0.0f, -10.0f, 10.0f, NULL, 1},
+};
+// En km/h y con clave propia en NVS: en m/s enteros 45 km/h pasaria a ser 47.
+// Nombres nuevos: una pagina abierta de antes enviaria m/s.
+const CampoInt CAMPOS_KMH[] = {
+  {"uVienK", &vientoMaxKmh, 54, 0, 180, true}, {"hVienK", &vientoHistKmh, 11, 0, 72, true},
+};
+// Tambien con clave propia, para no cambiar el bloque guardado.
+const CampoFloat CAMPOS_ANEM[] = {
+  {"vKmhV", &kmhPorVoltio, 0, 0, 1000, "vKmhV", 1},
+  {"vCeroV", &anemCeroV, 0, 0, 2, "vCeroV", 1},
 };
 const int N_INT = sizeof(CAMPOS_INT) / sizeof(CAMPOS_INT[0]);
 const int N_FLOAT = sizeof(CAMPOS_FLOAT) / sizeof(CAMPOS_FLOAT[0]);
@@ -339,7 +389,6 @@ enum EstadoPuertas {
   PT_ABRIENDO,
   PT_CERRANDO,
   PT_PAUSA_ANTES_MOVER,
-  PT_ESPERA_REFERENCIA,   // motor parado, falta comprobar la posicion
   PT_ERROR                // bloqueado hasta que una persona ordene cerrar
 };
 EstadoPuertas estadoPuertas = PT_CERRADAS;
@@ -355,7 +404,7 @@ const unsigned long ESPERA_CONSUMO_MS = 1000;   // tras la rampa, plazo para ver
 const unsigned long RECORRIDO_MINIMO_MS = 1500; // 50 mm no se recorren en menos tiempo
 
 // Busqueda de referencia: CERRANDO -> ESPERA -> SONDEO (abre) -> CONFIRMANDO (cierra)
-enum FaseReferencia { REF_NINGUNA, REF_CERRANDO, REF_ESPERA, REF_SONDEO, REF_CONFIRMANDO };
+enum FaseReferencia { REF_NINGUNA, REF_CERRANDO, REF_SONDEO, REF_CONFIRMANDO };
 FaseReferencia refFase = REF_NINGUNA;
 
 enum CausaPuertas {
@@ -401,6 +450,7 @@ const unsigned long PULSADOR_PARADA_MS = 50;   // durante la calibracion basta u
 
 unsigned long cierreTemporalEn = 0;
 bool cierreTemporalPendiente = false;
+bool aperturaArranque = false;      // falta la apertura temporal del arranque
 
 // v2.12: overrides separados (riego / puertas)
 struct OverrideManual {
@@ -416,29 +466,24 @@ bool  sueloValido       = false;
 int   sueloMalas        = 0;      // lecturas seguidas fuera de rango
 unsigned long ultimoSueloMs = 0;
 float vientoActual      = 0.0;
-volatile unsigned long pulsosAnemometro = 0;
-volatile unsigned long ultimoPulsoUs    = 0;
 unsigned long ultimaMedicionVientoMs    = 0;
-const unsigned long DEBOUNCE_ANEM_US = 2000;
-
-portMUX_TYPE muxAnem = portMUX_INITIALIZER_UNLOCKED;
+// Lecturas del anemometro en la ventana en curso
+uint64_t anemSuma = 0;
+uint32_t anemLecturas = 0;
+unsigned long anemUltimaLectura = 0;
+float anemMv = 0;                      // media de la ultima ventana, en el pin
+unsigned long anemMvTotal = 0;         // suma de medias y cuantas: las usa el
+unsigned long anemVentanas = 0;        // asistente para promediar lo que quiera
+const float ANEM_TOPE_MV = 2950;       // el ADC no mide mas: viento desconocido pero alto
 
 // Las funciones van despues de los tipos: el IDE inserta aqui sus prototipos.
-void IRAM_ATTR isrAnemometro() {
-  unsigned long ahoraUs = micros();
-  if (ahoraUs - ultimoPulsoUs >= DEBOUNCE_ANEM_US) {
-    pulsosAnemometro++;
-    ultimoPulsoUs = ahoraUs;
-  }
-}
-
 float vientoFiltrado    = 0.0;
 float temperaturaActual = 0.0;
 float temperaturaFiltrada = 0.0;
 bool  tempInicializada  = false;
 bool  vientoInicializado = false;
 int   ventanasVientoAlto = 0;
-unsigned long ultimoPulsoVistoMs = 0;
+unsigned long ultimoGiroMs = 0;
 const unsigned long VENTANA_VIENTO_MS = 1000;
 const int VENTANAS_CIERRE = 3;    // plazo maximo de reaccion: 3 s
 bool  tempValida        = false;
@@ -578,6 +623,7 @@ void sanearConfig() {
   histeresisHumedad = clampi(histeresisHumedad, 0, 99 - umbralHumedad);
   if (histeresisViento  >= umbralVientoPuertas) histeresisViento  = max(0, umbralVientoPuertas  - 1);
   if (histeresisTemp    >= umbralTemperatura)   histeresisTemp    = max(0, umbralTemperatura    - 1);
+  if (vientoHistKmh     >= vientoMaxKmh)        vientoHistKmh     = max(0, vientoMaxKmh        - 1);
   if (histeresisHumedad >= umbralHumedad)       histeresisHumedad = max(0, umbralHumedad       - 1);
 
   // Tiempos de puertas coherentes: la rampa y la proteccion de atasco tienen
@@ -600,7 +646,7 @@ const char* errorConfig() {
   int totalMs = (tiempoRecorrido + margenSeguridad) * 1000;
   if (sueloDry - sueloWet < SUELO_RANGO_MIN) return "No se ha guardado. Suelo: el valor DRY debe superar al WET en 200 o más.";
   if (histeresisTemp > 0 && histeresisTemp >= umbralTemperatura) return "No se ha guardado. Temperatura: la histéresis debe ser menor que la de apertura.";
-  if (histeresisViento > 0 && histeresisViento >= umbralVientoPuertas) return "No se ha guardado. Viento: la histéresis debe ser menor que el viento máximo.";
+  if (vientoHistKmh > 0 && vientoHistKmh >= vientoMaxKmh) return "No se ha guardado. Viento: la histéresis debe ser menor que el viento máximo.";
   if (corrienteAtasco <= corrienteMinima + 0.1f) return "No se ha guardado. Corriente: la de atasco debe superar a la mínima en más de 0,1 A.";
   if (totalMs < 3000) return "No se ha guardado. Puertas: recorrido más margen debe ser de 3 s o más.";
   if (rampaMs > totalMs / 2) return "No se ha guardado. Puertas: el arranque suave no puede pasar de la mitad de recorrido más margen.";
@@ -608,7 +654,14 @@ const char* errorConfig() {
   return NULL;
 }
 
+// Limites de viento en m/s enteros a partir de los de km/h.
+void vientoAMps(int maxKmh, int histKmh, int &maxMps, int &histMps) {
+  maxMps  = (int)lroundf(maxKmh / KMH);
+  histMps = max(0, min((int)lroundf(histKmh / KMH), maxMps - 1));
+}
+
 void copiarConfig(ConfigGuardada &c) {
+  vientoAMps(vientoMaxKmh, vientoHistKmh, umbralVientoPuertas, histeresisViento);
   c.version = CONFIG_VERSION;
   c.porHorario = puertasPorHorario ? 1 : 0;
   for (int i = 0; i < N_INT; i++)   c.enteros[i] = *CAMPOS_INT[i].valor;
@@ -662,6 +715,12 @@ void cargarConfig() {
   esperaRiegoMs = (unsigned long)clampi(prefs.getInt("pidT", 1200), ESPERA_MIN_MS / 1000, ESPERA_MAX_MS / 1000) * 1000UL;
   diaRiego = prefs.getInt("pidDia", 0);
   regadoHoySeg = clampi(prefs.getInt("pidSeg", 0), 0, 86400);
+  int maxKmh  = clampi(prefs.getInt(CAMPOS_KMH[0].clave, CAMPOS_KMH[0].def), CAMPOS_KMH[0].lo, CAMPOS_KMH[0].hi);
+  int histKmh = clampi(prefs.getInt(CAMPOS_KMH[1].clave, CAMPOS_KMH[1].def), CAMPOS_KMH[1].lo, CAMPOS_KMH[1].hi);
+  for (const CampoFloat &a : CAMPOS_ANEM) {
+    float v = prefs.getFloat(a.clave, a.def);
+    *a.valor = isfinite(v) ? clampf(v, a.lo, a.hi) : a.def;
+  }
   prefs.end();
 
   aplicarConfig(c);
@@ -672,6 +731,13 @@ void cargarConfig() {
     tiempoRecorrido = 6;
     margenSeguridad = 3;
   }
+  // Los km/h exactos solo valen si cuadran con el bloque: una version anterior
+  // pudo cambiar los m/s sin saber de ellos.
+  int maxMps, histMps;
+  vientoAMps(maxKmh, histKmh, maxMps, histMps);
+  bool cuadran = maxMps == umbralVientoPuertas && histMps == histeresisViento;
+  vientoMaxKmh  = cuadran ? maxKmh  : (int)lroundf(umbralVientoPuertas * KMH);
+  vientoHistKmh = cuadran ? histKmh : (int)lroundf(histeresisViento * KMH);
   sanearConfig();
   if (!actual || estrenaPid) {
     bool ok = guardarConfig();
@@ -686,7 +752,11 @@ bool guardarConfig() {
   ConfigGuardada c;
   copiarConfig(c);
   if (!prefs.begin("config", false)) return false;
-  bool ok = prefs.putBytes("cfg", &c, sizeof(c)) == sizeof(c);
+  // Antes que el bloque: si falla a medias, no cuadran y manda el bloque
+  bool ok = true;
+  for (const CampoInt &k : CAMPOS_KMH) ok = prefs.putInt(k.clave, *k.valor) > 0 && ok;
+  for (const CampoFloat &a : CAMPOS_ANEM) ok = prefs.putFloat(a.clave, *a.valor) > 0 && ok;
+  ok = ok && prefs.putBytes("cfg", &c, sizeof(c)) == sizeof(c);
   prefs.end();
   if (!ok) Serial.println("ERROR: no se pudo guardar la configuracion");
   return ok;
@@ -742,20 +812,15 @@ int leerHumedadSuelo() {
 
 float leerViento() {
   unsigned long ahora = millis();
-  unsigned long pulsos;
-  portENTER_CRITICAL(&muxAnem);
-  pulsos = pulsosAnemometro;
-  pulsosAnemometro = 0;
-  portEXIT_CRITICAL(&muxAnem);
-  if (pulsos > 0) ultimoPulsoVistoMs = ahora;
-
-  unsigned long dtMs = ahora - ultimaMedicionVientoMs;
   ultimaMedicionVientoMs = ahora;
-  if (dtMs == 0) return vientoActual;
-
-  float hz = pulsos * 1000.0 / dtMs;
-  float v = hz * mpsPorHz + offsetMps;
-  return v < 0 ? 0 : v;
+  if (anemLecturas > 0) anemMv = (float)anemSuma / anemLecturas;
+  anemSuma = 0;
+  anemLecturas = 0;
+  anemMvTotal += (unsigned long)lroundf(anemMv);
+  anemVentanas++;
+  float voltios = max(0.0f, anemMv / 1000.0f - anemCeroV);
+  if (voltios > 0.02f) ultimoGiroMs = ahora;
+  return voltios * (kmhPorVoltio > 0 ? kmhPorVoltio : KMH_POR_VOLTIO_PROVISIONAL) / KMH;
 }
 
 // Convierte la salida IS del modulo BTS7960 usando el factor medido/configurado
@@ -1268,14 +1333,6 @@ void moverMotorPuertas(bool abriendo) {
   inicioMovPuertas = millis();
 }
 
-void puertasEsperarReferencia() {
-  puertasDetener();
-  refFase = REF_ESPERA;
-  desdeExtremo = false;
-  estadoPuertas = PT_ESPERA_REFERENCIA;
-  Serial.println("[REF] cierre sin verificar: se comprobara con una apertura breve");
-}
-
 void puertasFinalizar(bool abiertas, unsigned long duracion) {
   puertasDetener();
   estadoPuertas = abiertas ? PT_ABIERTAS : PT_CERRADAS;
@@ -1287,6 +1344,15 @@ void puertasFinalizar(bool abiertas, unsigned long duracion) {
   else fallosCerrar = 0;
   registrarManiobra(abiertas ? "abiertas" : "cerradas", motivoPuertas);
   Serial.printf("[PUERTAS] posicion estimada, recorrido %.1f s\n", duracion / 1000.0f);
+}
+
+// Cierre dudoso: se comprueba abriendo un poco y volviendo a cerrar. Es igual
+// con viento fuerte: dura unos 2 s y termina cerrando.
+void puertasComprobarCierre() {
+  Serial.println("[REF] cierre sin verificar: se comprueba con una apertura breve");
+  desdeExtremo = false;
+  refFase = REF_SONDEO;
+  puertasProgramar(true);
 }
 
 void puertasAtasco() {
@@ -1307,15 +1373,6 @@ void puertasAtasco() {
 }
 
 void actualizarPuertas() {
-  if (estadoPuertas == PT_ESPERA_REFERENCIA) {
-    // El sondeo abre un poco: exige haber medido el viento y que sea bajo
-    if (vientoInicializado && !vientoAlto) {
-      refFase = REF_SONDEO;
-      puertasProgramar(true);
-    }
-    return;
-  }
-
   if (estadoPuertas == PT_PAUSA_ANTES_MOVER) {
     bool abrir = (movPendiente == PT_ABRIENDO);
     bool invierte = haMovidoPuertas && ultimoSentidoAbrir != abrir;
@@ -1393,7 +1450,7 @@ void actualizarPuertas() {
       if (refFase == REF_CONFIRMANDO) {
         if (duracion < esperadoMs * 3 / 4) { puertasFallo(CAUSA_AMBIGUA); return; }
       } else if (refFase == REF_CERRANDO || dudoso) {
-        puertasEsperarReferencia();
+        puertasComprobarCierre();
         return;
       }
       // Se mantiene la orden hasta completar el tiempo previsto: en el extremo
@@ -1413,7 +1470,7 @@ void actualizarPuertas() {
       // Puede estar ya en el extremo o no haber motor/sensor: cero amperios
       // no prueba nada por si solo, asi que el cierre se comprueba.
       if (abriendo || refFase == REF_CONFIRMANDO) puertasFallo(CAUSA_SIN_CONSUMO);
-      else puertasEsperarReferencia();
+      else puertasComprobarCierre();
       return;
     }
     if (refFase == REF_SONDEO) {
@@ -1447,6 +1504,11 @@ bool franjaPuertasActiva() {
 // Mide cada segundo, al margen de los demas sensores. El filtro decide la
 // reapertura y el valor mostrado; el cierre no espera al filtro mas de 3 s.
 void muestrearViento() {
+  if (anemLecturas == 0 || millis() - anemUltimaLectura >= 2) {
+    anemUltimaLectura = millis();
+    anemSuma += analogReadMilliVolts(PIN_ANEMOMETRO);
+    anemLecturas++;
+  }
   unsigned long dt = millis() - ultimaMedicionVientoMs;
   if (dt < VENTANA_VIENTO_MS) return;
   vientoActual = leerViento();
@@ -1458,23 +1520,21 @@ void muestrearViento() {
     float tau = vientoSuavizado * 200.0f;
     vientoFiltrado += (vientoActual - vientoFiltrado) * dt / (tau + dt);
   }
-  ventanasVientoAlto = (vientoActual >= umbralVientoPuertas) ? min(ventanasVientoAlto + 1, VENTANAS_CIERRE) : 0;
+  float maximo = vientoMaxKmh / KMH;
+  bool alto = vientoActual >= maximo || anemMv >= ANEM_TOPE_MV;
+  ventanasVientoAlto = alto ? min(ventanasVientoAlto + 1, VENTANAS_CIERRE) : 0;
 
-  if (vientoFiltrado >= umbralVientoPuertas || ventanasVientoAlto >= VENTANAS_CIERRE) vientoAlto = true;
-  else if (vientoActual < umbralVientoPuertas &&
-           vientoFiltrado < (umbralVientoPuertas - histeresisViento)) vientoAlto = false;
+  if (vientoFiltrado >= maximo || ventanasVientoAlto >= VENTANAS_CIERRE) vientoAlto = true;
+  else if (!alto &&
+           vientoFiltrado < ((vientoMaxKmh - vientoHistKmh) / KMH)) vientoAlto = false;
 }
 
 void aplicarProteccionViento() {
   // Se llama en cada vuelta del loop para que una lectura nueva de viento
   // no espere al intervalo periodico de automatismos de puertas.
   if (!vientoAlto) return;
-  if (refFase == REF_SONDEO) {
-    refFase = REF_CERRANDO;       // volver a cerrar y esperar a que amaine
-    puertasProgramar(false);
-    return;
-  }
-  // El retroceso tras un atasco termina primero: libera lo que obstruye
+  // La comprobacion del cierre ya acaba cerrando, y el retroceso tras un
+  // atasco termina primero: libera lo que obstruye
   if (buscandoReferencia() || retrocediendo) return;
   if (estadoPuertas != PT_ERROR && puertasAbiertasOAbriendo()) {
     Serial.println("[SEGURIDAD] viento fuerte: orden inmediata de cierre");
@@ -1566,9 +1626,35 @@ void checkPuertas() {
 //   - Activa override manual de PUERTAS.
 //   - Viento: bloquea solo apertura, no cierre.
 // ============================================================
+int overrideTemporalSeg() { return max(manualOverrideSeg, aperturaTemporalSeg + 10); }
+
+// Abre, espera aperturaTemporalSeg y cierra; despues vuelve el automatico.
+void abrirTemporal(const char* motivo) {
+  puertasAbrir(motivo);
+  cierreTemporalPendiente = true;
+  activarOverrideMs(ovPuertas, (unsigned long)overrideTemporalSeg() * 1000UL);
+}
+
+// Una sola vez por arranque, al quedar las puertas cerradas y comprobadas.
+// Cualquier orden de una persona o un fallo la anulan.
+void checkAperturaArranque() {
+  if (!aperturaArranque || buscandoReferencia()) return;
+  if (estadoPuertas != PT_CERRADAS) {
+    if (estadoPuertas == PT_ERROR || puertasAbiertasOAbriendo()) aperturaArranque = false;
+    return;
+  }
+  aperturaArranque = false;
+  if (vientoAlto) {
+    Serial.println("Apertura de arranque anulada: viento fuerte");
+    return;
+  }
+  Serial.printf("Apertura de arranque: %d s\n", aperturaTemporalSeg);
+  abrirTemporal("arranque");
+}
+
 void pulsarAccion(const char* nombre) {
   if (!buscandoReferencia()) cerradaPorViento = false;
-  int overrideSeg = max(manualOverrideSeg, aperturaTemporalSeg + 10);
+  int overrideSeg = overrideTemporalSeg();
   unsigned long overrideMs = (unsigned long)overrideSeg * 1000UL;
 
   if (buscandoReferencia()) {
@@ -1581,9 +1667,7 @@ void pulsarAccion(const char* nombre) {
       Serial.printf("Pulsador %s ignorado: viento fuerte (no se abre)\n", nombre);
       return;
     }
-    puertasAbrir("pulsador");
-    cierreTemporalPendiente = true;
-    activarOverrideMs(ovPuertas, overrideMs);
+    abrirTemporal("pulsador");
     Serial.printf("Pulsador %s -> apertura temporal %d s (override %d s)\n",
                   nombre, aperturaTemporalSeg, overrideSeg);
   } else if (puertasAbiertasOAbriendo()) {
@@ -1695,6 +1779,7 @@ void calibIniciar() {
   Serial.println("[CALIB] Iniciando ciclo CERRAR -> ABRIR -> CERRAR...");
   Serial.println("[CALIB] ASEGURATE DE QUE EL RECORRIDO ESTA DESPEJADO");
   calibrando = true;
+  aperturaArranque = false;
   calibResultado = "";
   calibFase = 0;
   cerradaPorViento = false;
@@ -1908,6 +1993,12 @@ input[type=number]{width:80px}
 .val.mal{color:#ff5252}
 #resp{position:fixed;left:15px;right:15px;bottom:15px;padding:12px 15px;border-radius:8px;background:#2e7d32;color:#fff;box-shadow:0 2px 10px #000;cursor:pointer}
 #resp.err{background:#b71c1c}
+#asist{position:fixed;inset:0;overflow:auto;background:#1e1e1e;padding:15px}
+#asist .card{max-width:560px;margin:0 auto}
+#asist p{line-height:1.45}
+#asist button{margin:4px 6px 4px 0}
+.btn-gris{background:#555;color:#fff}
+.btn-gris:hover{background:#666}
 .caducado .val{color:#777;text-decoration:line-through}
 </style></head><body>
 <h1>🌱 Invernadero</h1>
@@ -1921,7 +2012,7 @@ input[type=number]{width:80px}
 <div class="grid">
   <div><div class="lbl">Hora</div><div class="val" id="hora">--</div></div>
   <div><div class="lbl">Suelo</div><div class="val" id="suelo">--%</div><div class="lbl" style="font-size:11px">raw: <span id="sueloRaw">--</span></div></div>
-  <div><div class="lbl">Viento</div><div class="val" id="viento">-- m/s</div><div class="lbl" style="font-size:11px" id="vientoF"></div></div>
+  <div><div class="lbl">Viento</div><div class="val" id="viento">-- km/h</div><div class="lbl" style="font-size:11px" id="vientoF"></div></div>
   <div><div class="lbl">Temp amb.</div><div class="val" id="temp">--°C</div><div class="lbl" style="font-size:11px" id="tempF"></div></div>
   <div><div class="lbl">Hum. amb.</div><div class="val" id="humAmb">--%</div></div>
   <div><div class="lbl">Válvula</div><div class="val" id="valvula">--</div></div>
@@ -1975,8 +2066,8 @@ input[type=number]{width:80px}
 <div class="row">Temp. apertura (°C): <input type="number" name="uTemp" min="0" max="50" value="%UTEMP%"></div>
 <div class="row">Histéresis temp. (°C): <input type="number" name="hTemp" min="0" max="10" value="%HTEMP%"></div>
 <div class="row">Tiempo mín. entre movim. por temp. (s): <input type="number" name="minT" min="30" max="3600" value="%MINT%"></div>
-<div class="row">Viento máx. (m/s): <input type="number" name="uViento" min="0" max="50" value="%UVIENTO%"></div>
-<div class="row">Histéresis viento (m/s): <input type="number" name="hVien" min="0" max="20" value="%HVIEN%"></div>
+<div class="row">Viento máx. (km/h): <input type="number" name="uVienK" min="0" max="180" value="%UVIENTO%"></div>
+<div class="row">Histéresis viento (km/h): <input type="number" name="hVienK" min="0" max="72" value="%HVIEN%"></div>
 <div class="row">Tiempo recorrido (s): <input type="number" name="tRec" min="1" max="120" value="%TREC%"></div>
 <div class="row">Margen seguridad (s): <input type="number" name="mSeg" min="0" max="30" value="%MSEG%"></div>
 <small>Para el actuador de 50 mm (13,5 mm/s a plena carga), el recorrido nominal es de unos 3,7 s. El valor inicial combinado es 9 s; ajústalo solo si el movimiento real de las puertas lo requiere.</small>
@@ -2018,7 +2109,8 @@ Requiere que la hora del RTC esté ajustada.</small>
 &bull; Si están abiertas o abriéndose: cierra.<br>
 &bull; Si están paradas o en ERROR: cierra para recuperar la referencia. Al terminar abren un instante y vuelven a cerrar.<br>
 &bull; Durante la calibración basta un toque para detenerlas.<br>
-El temporizador empieza a contar cuando la puerta termina de abrirse.</small>
+El temporizador empieza a contar cuando la puerta termina de abrirse.<br>
+Al encender el equipo, tras comprobar que están cerradas, las puertas también se abren una vez durante este tiempo (salvo con viento fuerte).</small>
 </div>
 
 <div class="card">
@@ -2034,8 +2126,10 @@ al aire (seco) y con el sensor en agua/tierra muy mojada (húmedo), y pon esos n
 <div class="row">Suelo DRY (raw en aire, seco): <input type="number" name="sDry" min="0" max="4095" value="%SDRY%"></div>
 <div class="row">Suelo WET (raw en agua, húmedo): <input type="number" name="sWet" min="0" max="4095" value="%SWET%"></div>
 <small>Una lectura muy fuera de estos valores se trata como avería y no se riega. Con el seco cerca de 4095 no se puede detectar un cable cortado.</small>
-<div class="row">Viento: m/s por Hz <input type="number" name="vMps" step="0.0001" min="0.001" max="10" value="%VMPS%"></div>
-<div class="row">Viento: offset m/s <input type="number" name="vOff" step="0.01" min="-10" max="10" value="%VOFF%"></div>
+<div class="row"><button type="button" onclick="anemAbrir()">🌬️ Calibrar anemómetro</button></div>
+<div class="row">Viento: km/h por voltio <input type="number" name="vKmhV" step="0.01" min="0" max="1000" value="%VKMHV%"></div>
+<div class="row">Viento: voltios en reposo <input type="number" name="vCeroV" step="0.001" min="0" max="2" value="%VCEROV%"></div>
+<small>Los rellena el asistente. Con 0 km/h por voltio está sin calibrar y la velocidad es provisional.</small>
 <div class="row">Suavizado viento (%): <input type="number" name="vWind" min="0" max="100" value="%VWIND%"></div>
 <small>0 = sin filtro; 30 = suave (unos 6 s, recomendado); 100 = muy lento (unos 20 s). Con cualquier valor, 3 segundos seguidos por encima del viento máximo cierran las puertas.</small>
 </div>
@@ -2053,6 +2147,69 @@ al aire (seco) y con el sensor en agua/tierra muy mojada (húmedo), y pon esos n
 </div>
 </form>
 
+<div id="asist" role="dialog" aria-modal="true" aria-labelledby="asT" hidden><div class="card">
+<h2 id="asT" tabindex="-1">🌬️ Calibrar anemómetro</h2>
+
+<div data-paso="cero">
+<p><b>Paso 1 de 3. Comprobar la señal.</b> Sujeta las cazoletas para que <b>no giren</b> y pulsa «Empezar».</p>
+<button type="button" id="asEmpezar" onclick="anemMedir('cero', 4)">Empezar</button>
+</div>
+
+<div data-paso="giro">
+<p><b>Paso 1 de 3.</b> Ahora <b>gíralo con la mano</b>, rápido, hasta que aparezca la confirmación.</p>
+</div>
+
+<div data-paso="metodo">
+<p>✅ El anemómetro da señal.</p>
+<p><b>Paso 2 de 3. Elige según lo que tengas a mano.</b></p>
+<p><button type="button" onclick="anemPaso('ref')">Tengo un anemómetro de mano</button><br><small>Lo más fiable. Hace falta un día con viento.</small></p>
+<p><button type="button" onclick="anemPaso('med')">Tengo una cinta métrica</button><br><small>Rápido y sin viento, pero aproximado: puede desviarse un 20 % o más.</small></p>
+<p><button type="button" onclick="anemPaso('fab')">Tengo el dato del fabricante</button><br><small>A cuántos km/h corresponde un voltaje.</small></p>
+</div>
+
+<div data-paso="ref">
+<p>Pon el otro anemómetro al lado y a la misma altura. Pulsa «Medir 30 segundos», fíjate en su <b>velocidad media</b> durante ese tiempo y escríbela al terminar.</p>
+<p><small>Haz 2 o 3 medidas con viento de más de 10 km/h. Cuanto más viento, mejor. La protección sigue activa: las puertas pueden cerrarse.</small></p>
+<button type="button" id="asMedir" onclick="anemMedir('ref', 30)">Medir 30 segundos</button>
+<div id="asRef" hidden><div class="row">Media del otro anemómetro: <input type="number" id="asRefV" min="0" step="0.1">
+<select id="asRefU"><option value="1">km/h</option><option value="3.6">m/s</option></select></div>
+<button type="button" onclick="anemAnotar()">Añadir medida</button></div>
+<div id="asLista"></div>
+<div id="asRefFin" hidden><button type="button" onclick="anemRefFin()">Calcular</button>
+<button type="button" class="btn-gris" onclick="anemBorrar()">Borrar medidas</button></div>
+</div>
+
+<div data-paso="med">
+<p>1. Mide en centímetros desde el <b>eje de giro</b> hasta el <b>centro de una cazoleta</b>.</p>
+<div class="row">Distancia (cm): <input type="number" id="asMed" min="1" max="50" step="0.1"></div>
+<p>2. Pulsa «Empezar a girar» y dale a mano <b>20 vueltas seguidas</b>, a buen ritmo. Una marca de cinta en una cazoleta ayuda a contarlas. En la vuelta 20, pulsa el botón sin parar de girar.</p>
+<button type="button" id="asVueltas" onclick="anemVueltas()">Empezar a girar</button>
+<button type="button" id="asVueltasFin" onclick="anemVueltasFin()" hidden>He dado 20 vueltas</button>
+</div>
+
+<div data-paso="fab">
+<p>Copia el dato del fabricante. Por ejemplo: «3,8 V = 30 m/s».</p>
+<div class="row"><input type="number" id="asFabN" min="0" step="any"> voltios son <input type="number" id="asFabV" min="0" step="any"> <select id="asFabU"><option value="1">km/h</option><option value="3.6">m/s</option></select></div>
+<p>¿Hay un divisor de tensión entre el anemómetro y la placa? Escribe qué parte del voltaje deja pasar.</p>
+<div class="row">Llega a la placa (%): <input type="number" id="asFabD" min="1" max="100" step="any" value="100"></div>
+<small>100 = conectado directamente. Con resistencias de 10 kΩ y 22 kΩ: 68,75.</small><br>
+<button type="button" onclick="anemFab()">Calcular</button>
+</div>
+
+<div data-paso="fin">
+<p><b>Paso 3 de 3. Revisar y guardar.</b></p>
+<p id="asRes"></p>
+<button type="button" id="asGuardar" onclick="anemGuardar()">Guardar calibración</button>
+</div>
+
+<div data-paso="hecho">
+<p>✅ <b>Anemómetro calibrado.</b> Compara el viento de la pantalla con el real durante unos días de viento.</p>
+</div>
+
+<p id="asMsg" role="status"></p>
+<button type="button" class="btn-gris" id="asAtras" onclick="anemAtras()">Atrás</button>
+<button type="button" class="btn-gris" onclick="anemCerrar()" id="asCerrar">Cancelar</button>
+</div></div>
 <script>
 var ultimoOK = Date.now(), REFRESCO = %IWEBJS%;
 function el(id){ return document.getElementById(id); }
@@ -2127,10 +2284,12 @@ function avisosDe(d){
     d:'Se ha regado varias veces y la humedad no sube. Comprueba que sale agua y que el sensor está clavado en la tierra. Lo volverá a intentar en el horario siguiente, o si abres la válvula a mano.'});
   if (d.riegoTope) l.push({t:'Límite de riego de hoy alcanzado',
     d:'La tierra sigue por debajo de la humedad objetivo. Si hace falta más agua, sube el límite diario en Riego.'});
-  if (d.vientoAlto) l.push({t:'Viento fuerte (máximo ' + d.vientoMax + ' m/s)',
-    d:'No se pueden abrir las puertas hasta que baje de ' + d.vientoBaja + ' m/s.'});
+  if (d.vientoAlto) l.push({t:'Viento fuerte (máximo ' + d.vientoMax + ' km/h)',
+    d:'No se pueden abrir las puertas hasta que baje de ' + d.vientoBaja + ' km/h.'});
   if (!d.vientoOK) l.push({t:'Sin medida de viento', d:'Las puertas no se abren hasta tenerla. Al encender tarda unos segundos.'});
-  if (d.sinPulsos >= 720) l.push({t:'El anemómetro no gira desde hace ' + Math.floor(d.sinPulsos/60) + ' h',
+  if (!d.anemCal) l.push({t:'Anemómetro sin calibrar',
+    d:'La velocidad del viento es provisional y puede estar muy equivocada. Usa «Calibrar anemómetro», en Calibración sensores.'});
+  if (d.sinGiro >= 720) l.push({t:'El anemómetro no gira desde hace ' + Math.floor(d.sinGiro/60) + ' h',
     d:'Comprueba que no esté desconectado: sin él no hay protección contra el viento.'});
   if (!d.tempOK) l.push({err:true, t:'Sin lectura del sensor de temperatura',
     d:'Las puertas no se abren ni cierran por temperatura. Si no desaparece en unos segundos, revisa el cableado del SHT31 (SDA GPIO 16, SCL GPIO 17).'});
@@ -2152,11 +2311,12 @@ function actualizar(){
   fetch('/datos',{signal:corte.signal}).then(r=>{ if(!r.ok) throw r.status; return r.json(); }).then(d=>{
     ultimoOK = Date.now();
     comprobarConexion();
+    anemDato(d);
     el('hora').innerText = d.hora;
     el('suelo').innerText = d.sueloOK ? d.suelo + '%' : '--%';
     el('sueloRaw').innerText = d.sueloRaw;
-    el('viento').innerText = d.vientoOK ? d.viento + ' m/s' : '--';
-    el('vientoF').innerText = 'filtrado: ' + d.vientoF + ' m/s';
+    el('viento').innerText = d.vientoOK ? d.viento + ' km/h' : '--';
+    el('vientoF').innerText = 'filtrado: ' + d.vientoF + ' km/h · ' + (d.anemMv / 1000).toFixed(2) + ' V';
     el('tempF').innerText = d.tempOK ? 'para decidir: ' + d.tempF + '°C' : 'sin lectura válida';
     el('maniobra').innerText = d.maniobra;
     el('ciclo').innerText = 'ciclo máx. en marcha: ' + d.cicloMax + ' ms';
@@ -2188,6 +2348,148 @@ function comprobarConexion(){
   el('edad').innerText = viejo ? 'Datos de hace ' + s + ' s' : '';
   document.body.className = viejo ? 'caducado' : '';
 }
+// ---- Asistente del anemometro ----
+// La placa promedia el voltaje cada segundo y va sumando; aqui se restan dos
+// lecturas de /datos. Una WiFi cortada a mitad no estropea la medida.
+var an = {paso:'', ult:null, ini:null, modo:'', seg:0, cero:0, medidas:[], v:0, k:0, de:'metodo', t0:0, giros:0};
+function anemMsg(t){ el('asMsg').innerText = t || ''; }
+function anemNum(x, dec){ return x.toLocaleString('es', {maximumFractionDigits:dec}); }
+function anemPaso(p){
+  an.paso = p; an.modo = p === 'giro' ? 'giro' : ''; an.ini = null; an.giros = 0;
+  document.querySelectorAll('[data-paso]').forEach(e=>{ e.hidden = e.dataset.paso !== p; });
+  el('asAtras').hidden = p === 'cero' || p === 'hecho';
+  el('asCerrar').innerText = p === 'hecho' ? 'Cerrar' : 'Cancelar';
+  el('asEmpezar').disabled = el('asMedir').disabled = false;
+  el('asVueltas').hidden = false; el('asVueltasFin').hidden = true;
+  el('asRef').hidden = true;
+  anemMsg('');
+  if (p === 'ref') anemLista();
+}
+function anemAbrir(){
+  an.medidas = [];
+  el('asist').hidden = false;
+  anemPaso('cero');
+  el('asT').focus();
+}
+function anemCerrar(){ an.paso = ''; an.modo = ''; el('asist').hidden = true; }
+function anemAtras(){ anemPaso(an.paso === 'fin' ? an.de : an.paso === 'giro' || an.paso === 'metodo' ? 'cero' : 'metodo'); }
+function anemMedir(modo, seg){
+  an.modo = modo; an.seg = seg; an.ini = null;
+  el('asEmpezar').disabled = el('asMedir').disabled = true;
+  el('asRef').hidden = true;
+  anemMsg('Preparando…');
+}
+function anemDato(d){
+  var a = {s:d.anemS, n:d.anemN, v:d.anemMv / 1000, max:d.vientoMax};
+  an.ult = a;
+  if (!an.paso || !an.modo) return;
+  if (an.modo === 'giro') {
+    var sube = a.v - an.cero;
+    if (sube >= 0.05) { if (++an.giros >= 2) { anemPaso('metodo'); return; } }
+    else an.giros = 0;
+    anemMsg('Voltaje: ' + anemNum(a.v, 3) + ' V (quieto: ' + anemNum(an.cero, 3) + ' V).\nSi no cambia al girarlo, comprueba los cables (GPIO 2 y GND) y prueba a intercambiarlos.');
+    return;
+  }
+  if (!an.ini) { an.ini = a; return; }
+  var seg = (a.n - an.ini.n) >>> 0;
+  if (seg > 900) {
+    anemPaso(an.paso);
+    anemMsg('⛔ La medida ha tardado demasiado o el equipo se ha reiniciado. Repítela.');
+    return;
+  }
+  if (seg < 1) return;
+  var media = ((a.s - an.ini.s) >>> 0) / seg / 1000;
+  if (an.modo === 'vueltas') { anemMsg('👉 Cuenta 20 vueltas… Voltaje medio: ' + anemNum(media, 3) + ' V'); return; }
+  if (an.modo === 'vueltasfin') { anemMed(media); return; }
+  if (seg < an.seg) { anemMsg('Midiendo… quedan ' + (an.seg - seg) + ' s. Voltaje medio: ' + anemNum(media, 3) + ' V'); return; }
+  var modo = an.modo;
+  an.modo = '';
+  el('asEmpezar').disabled = el('asMedir').disabled = false;
+  if (modo === 'cero') {
+    if (media > 1) { anemMsg('⛔ Hay ' + anemNum(media, 2) + ' V con el anemómetro quieto. Sujeta las cazoletas; si sigue igual, revisa los cables (GPIO 2 y GND).'); return; }
+    an.cero = Math.round(media * 1000) / 1000;
+    anemPaso('giro');
+    return;
+  }
+  an.v = media - an.cero;
+  if (an.v < 0.05) { anemMsg('⛔ Casi no ha girado. Espera a que haya más viento y repite la medida.'); return; }
+  el('asRef').hidden = false; el('asRefV').value = '';
+  anemMsg('Medido: ' + anemNum(media, 3) + ' V. Escribe la media del otro anemómetro.');
+  el('asRefV').focus();
+}
+function anemAnotar(){
+  var v = parseFloat(el('asRefV').value) * parseFloat(el('asRefU').value);
+  if (!(v >= 3 && v <= 216)) { anemMsg('⛔ Escribe la velocidad media, entre 3 y 216 km/h.'); return; }
+  an.medidas.push({x:an.v, v:v});
+  el('asRef').hidden = true; anemMsg(''); anemLista();
+}
+function anemLista(){
+  el('asLista').innerText = an.medidas.map((m, i)=>'Medida ' + (i + 1) + ': ' + anemNum(m.v, 1) + ' km/h con ' + anemNum(m.x, 3) + ' V').join('\n');
+  el('asRefFin').hidden = !an.medidas.length;
+}
+function anemBorrar(){ an.medidas = []; anemLista(); anemMsg(''); }
+function anemRefFin(){
+  // Recta por el reposo: quieto, sin viento. Pesa mas el viento fuerte.
+  var a = 0, b = 0, ks = an.medidas.map(m=>m.v / m.x), nota = '';
+  an.medidas.forEach(m=>{ a += m.v * m.x; b += m.x * m.x; });
+  if (Math.max(...ks) / Math.min(...ks) > 1.25) nota = '⚠️ Las medidas no coinciden entre sí. Mejor vuelve atrás y repítelas.';
+  else if (ks.length === 1) nota = 'Con una sola medida el resultado es menos fiable.';
+  anemFin(a / b, nota);
+}
+function anemVueltas(){
+  var r = parseFloat(el('asMed').value);
+  if (!(r >= 1 && r <= 50)) { anemMsg('⛔ Escribe primero la distancia, entre 1 y 50 cm.'); return; }
+  an.modo = 'vueltas'; an.ini = null; an.t0 = Date.now();
+  el('asVueltas').hidden = true; el('asVueltasFin').hidden = false;
+  anemMsg('👉 Empieza a girar y cuenta 20 vueltas.');
+}
+function anemVueltasFin(){
+  an.dt = (Date.now() - an.t0) / 1000;
+  el('asVueltasFin').hidden = true;
+  if (an.dt < 8) { anemPaso('med'); anemMsg('⛔ Demasiado rápido para medirlo bien. Repite: las 20 vueltas deben durar 8 segundos o más.'); return; }
+  an.modo = 'vueltasfin';
+  if (an.ini && an.ult.n !== an.ini.n) anemMed(((an.ult.s - an.ini.s) >>> 0) / ((an.ult.n - an.ini.n) >>> 0) / 1000);
+}
+function anemMed(media){
+  var x = media - an.cero, r = parseFloat(el('asMed').value), dt = an.dt;
+  if (!(x >= 0.02)) { anemPaso('med'); anemMsg('⛔ Ha dado muy poco voltaje. Repite girándolo más rápido.'); return; }
+  // Las cazoletas van unas 3 veces mas despacio que el viento
+  anemFin(3.6 * 3 * 2 * Math.PI * r / 100 * 20 / dt / x, 'Es un cálculo aproximado. Deja margen en «Viento máximo».');
+}
+function anemFab(){
+  var n = parseFloat(el('asFabN').value), v = parseFloat(el('asFabV').value) * parseFloat(el('asFabU').value), p = parseFloat(el('asFabD').value);
+  if (!(n > 0 && v > 0 && p > 0 && p <= 100)) { anemMsg('⛔ Rellena todos los números; deben ser mayores que 0.'); return; }
+  anemFin(v / (n * p / 100), '');
+}
+function anemFin(k, nota){
+  var de = an.paso, antes = parseFloat(document.querySelector('[name=vKmhV]').value);
+  k = Math.round(k * 100) / 100;
+  if (!(k >= 1 && k <= 1000)) { anemMsg('⛔ El resultado no es razonable (' + k + ' km/h por voltio). Revisa los datos.'); return; }
+  an.k = k;
+  anemPaso('fin'); an.de = de;
+  var t = 'Cada voltio son ' + anemNum(k, 1) + ' km/h' + (antes > 0 ? ' (ahora ' + anemNum(antes, 1) + ')' : ' (hasta ahora, sin calibrar)') + '.\n';
+  var c = k / (antes > 0 ? antes : %KPROV%);
+  if (Math.abs(c - 1) < 0.02) t += 'El viento marcará casi lo mismo que hasta ahora.';
+  else t += 'El viento marcará un ' + anemNum(Math.abs(c - 1) * 100, 0) + ' % ' + (c > 1 ? 'más' : 'menos') + ' que hasta ahora' +
+    (c < 1 ? ', así que las puertas se cerrarán con más viento que antes.' : ', así que las puertas se cerrarán antes.');
+  if (an.ult) t += '\nLas puertas se cierran a ' + an.ult.max + ' km/h, que son ' + anemNum(an.cero + an.ult.max / k, 2) + ' V en la placa.';
+  if (antes > 0 && (c > 3 || c < 1 / 3)) t += '\n⚠️ El cambio es muy grande. Repasa los datos antes de guardar.';
+  el('asRes').innerText = t + (nota ? '\n' + nota : '');
+}
+function anemGuardar(){
+  var b = el('asGuardar');
+  b.disabled = true; anemMsg('Guardando…');
+  orden('/config', new URLSearchParams({vKmhV:an.k.toFixed(2), vCeroV:an.cero.toFixed(3)})).then(r=>{
+    b.disabled = false;
+    if (an.paso !== 'fin') return;
+    if (!r.ok) { anemMsg('⛔ ' + r.texto); return; }
+    // El formulario sigue abierto: que no vuelva a guardar los valores viejos
+    document.querySelector('[name=vKmhV]').value = an.k.toFixed(2);
+    document.querySelector('[name=vCeroV]').value = an.cero.toFixed(3);
+    an.medidas = [];
+    anemPaso('hecho');
+  });
+}
 if (new URLSearchParams(location.search).has('guardado')) {
   mostrar('Configuración guardada.', true);
   history.replaceState(null, '', '/');
@@ -2216,8 +2518,8 @@ actualizar();
   h.replace("%UTEMP%",   String(umbralTemperatura));
   h.replace("%HTEMP%",   String(histeresisTemp));
   h.replace("%MINT%",    String(minTempMovSeg));
-  h.replace("%UVIENTO%", String(umbralVientoPuertas));
-  h.replace("%HVIEN%",   String(histeresisViento));
+  h.replace("%UVIENTO%", String(vientoMaxKmh));
+  h.replace("%HVIEN%",   String(vientoHistKmh));
   h.replace("%TREC%",    String(tiempoRecorrido));
   h.replace("%MSEG%",    String(margenSeguridad));
   h.replace("%VELP%",    String(velocidadPuertas));
@@ -2234,8 +2536,9 @@ actualizar();
 
   h.replace("%SDRY%",  String(sueloDry));
   h.replace("%SWET%",  String(sueloWet));
-  h.replace("%VMPS%",  String(mpsPorHz, 4));
-  h.replace("%VOFF%",  String(offsetMps, 2));
+  h.replace("%KPROV%", String(KMH_POR_VOLTIO_PROVISIONAL, 1));
+  h.replace("%VKMHV%", String(kmhPorVoltio, 2));
+  h.replace("%VCEROV%", String(anemCeroV, 3));
   h.replace("%VWIND%", String(vientoSuavizado));
 
   h.replace("%IRIEGO%", String(intervaloCheckRiego));
@@ -2267,6 +2570,8 @@ void handleConfig() {
   }
   ConfigGuardada antes;
   copiarConfig(antes);
+  int maxAntes = vientoMaxKmh, histAntes = vientoHistKmh;
+  float factorAntes = kmhPorVoltio, ceroAntes = anemCeroV;
   const char* malo = NULL;
   double v;
   for (int i = 0; i < N_INT && !malo; i++) {
@@ -2275,10 +2580,22 @@ void handleConfig() {
     if (!leerNumero(server.arg(c.clave), v) || v < c.lo || v > c.hi || v != floor(v)) malo = c.clave;
     else *c.valor = (int)v;
   }
+  for (const CampoInt &c : CAMPOS_KMH) {
+    if (malo || !server.hasArg(c.clave)) continue;
+    if (!leerNumero(server.arg(c.clave), v) || v < c.lo || v > c.hi || v != floor(v)) malo = c.clave;
+    else *c.valor = (int)v;
+  }
+  for (const CampoFloat &c : CAMPOS_ANEM) {
+    if (malo || !server.hasArg(c.web)) continue;
+    if (!leerNumero(server.arg(c.web), v) || (float)v < c.lo || (float)v > c.hi) malo = c.web;
+    else *c.valor = (float)v;
+  }
   for (int i = 0; i < N_FLOAT && !malo; i++) {
     const CampoFloat &c = CAMPOS_FLOAT[i];
-    if (!server.hasArg(c.clave)) continue;
-    if (!leerNumero(server.arg(c.clave), v) || (float)v < c.lo || (float)v > c.hi) malo = c.clave;
+    if (!c.web || !server.hasArg(c.web)) continue;
+    bool numero = leerNumero(server.arg(c.web), v);
+    v /= c.escala;
+    if (!numero || (float)v < c.lo || (float)v > c.hi) malo = c.web;
     else *c.valor = (float)v;
   }
   // El checkbox solo cuenta si llega el formulario completo
@@ -2287,6 +2604,10 @@ void handleConfig() {
   const char* incoherente = malo ? NULL : errorConfig();
   if (malo || incoherente) {
     aplicarConfig(antes);
+    vientoMaxKmh = maxAntes;
+    vientoHistKmh = histAntes;
+    kmhPorVoltio = factorAntes;
+    anemCeroV = ceroAntes;
     responder(400, "text/plain", malo ? String("No se ha guardado: valor no válido en el campo ") + malo : String(incoherente));
     return;
   }
@@ -2297,6 +2618,10 @@ void handleConfig() {
   }
   if (!guardarConfig()) {
     aplicarConfig(antes);
+    vientoMaxKmh = maxAntes;
+    vientoHistKmh = histAntes;
+    kmhPorVoltio = factorAntes;
+    anemCeroV = ceroAntes;
     responder(500, "text/plain", "No se pudo guardar en la memoria: sigue activa la configuración anterior. Inténtalo de nuevo.");
     return;
   }
@@ -2317,8 +2642,6 @@ String estadoValvulaTxt() {
 }
 
 String estadoPuertasTxt() {
-  if (estadoPuertas == PT_ESPERA_REFERENCIA)
-    return (vientoAlto || !vientoInicializado) ? "SIN VERIFICAR (espera viento)" : "BUSCANDO REFERENCIA";
   if (buscandoReferencia()) return "BUSCANDO REFERENCIA";
   switch (estadoPuertas) {
     case PT_CERRADAS:  return "CERRADAS (estimada)";
@@ -2336,7 +2659,6 @@ String estadoPuertasTxt() {
 // no usar comillas dobles ni barras invertidas en estos textos.
 String avisoPuertasTitulo() {
   if (estadoPuertas != PT_ERROR) {
-    if (refFase == REF_ESPERA && vientoAlto) return "Posición de las puertas sin comprobar";
     if (refFase != REF_NINGUNA && refFase != REF_CERRANDO) return "Comprobando la posición de las puertas";
     if (fallosAbrir > 0)  return "Posible atasco al abrir las puertas";
     if (fallosCerrar > 0) return "Posible atasco al cerrar las puertas";
@@ -2359,8 +2681,6 @@ String avisoPuertasDetalle() {
   String consumo = "El consumo llegó a " + String(falloCorriente, 2) + " A (límite " +
                    String(corrienteAtasco, 1) + " A).";
   if (estadoPuertas != PT_ERROR) {
-    if (refFase == REF_ESPERA && vientoAlto)
-      return "Para comprobarla hay que abrir un poco. Se hará sola cuando amaine el viento.";
     if (refFase != REF_NINGUNA && refFase != REF_CERRANDO)
       return "Las puertas se abren un poco y vuelven a cerrarse para confirmar que están cerradas.";
     if (fallosAbrir > 0 || fallosCerrar > 0)
@@ -2437,14 +2757,14 @@ void handleDatos() {
   json += "\"horaOK\":" + String(horaOK ? "true" : "false") + ",";
   json += "\"suelo\":" + String(humedadActual) + ",";
   json += "\"sueloRaw\":" + String(sueloRawActual) + ",";
-  json += "\"viento\":" + String(vientoActual, 1) + ",";
+  json += "\"viento\":" + String(vientoActual * KMH, 1) + ",";
   json += "\"vientoOK\":" + String(vientoInicializado ? "true" : "false") + ",";
-  json += "\"sinPulsos\":" + String((int)((millis() - ultimoPulsoVistoMs) / 60000UL)) + ",";
+  json += "\"sinGiro\":" + String((int)((millis() - ultimoGiroMs) / 60000UL)) + ",";
   json += "\"sueloOK\":" + String(sueloFiable() ? "true" : "false") + ",";
   json += "\"humOK\":" + String(humValida ? "true" : "false") + ",";
   json += "\"maniobra\":\"" + String(ultimaManiobra) + "\",";
   json += "\"cicloMax\":" + String((int)cicloMaxMs) + ",";
-  json += "\"vientoF\":" + String(vientoFiltrado, 1) + ",";
+  json += "\"vientoF\":" + String(vientoFiltrado * KMH, 1) + ",";
   json += "\"temp\":" + String(temperaturaActual, 1) + ",";
   json += "\"tempOK\":" + String(tempValida ? "true" : "false") + ",";
   json += "\"tempF\":" + String(temperaturaFiltrada, 1) + ",";
@@ -2462,8 +2782,13 @@ void handleDatos() {
   json += "\"avisoD\":\"" + avisoPuertasDetalle() + "\",";
   json += "\"rtcOK\":" + String(rtcOK ? "true" : "false") + ",";
   json += "\"vientoAlto\":" + String(vientoAlto ? "true" : "false") + ",";
-  json += "\"vientoMax\":" + String(umbralVientoPuertas) + ",";
-  json += "\"vientoBaja\":" + String(umbralVientoPuertas - histeresisViento) + ",";
+  // Suma y numero de ventanas de 1 s: el asistente resta dos lecturas
+  json += "\"anemMv\":" + String((int)anemMv) + ",";
+  json += "\"anemS\":" + String((int)anemMvTotal) + ",";
+  json += "\"anemN\":" + String((int)anemVentanas) + ",";
+  json += "\"anemCal\":" + String(kmhPorVoltio > 0 ? "true" : "false") + ",";
+  json += "\"vientoMax\":" + String(vientoMaxKmh) + ",";
+  json += "\"vientoBaja\":" + String(vientoMaxKmh - vientoHistKmh) + ",";
   json += "\"calibrando\":" + String(calibrando ? "true" : "false") + ",";
   json += "\"calibMsg\":\"" + String(calibResultado) + "\",";
   json += "\"corriente\":" + String(corrienteActual, 2) + ",";
@@ -2524,6 +2849,7 @@ void handleManual() {
       return;
     }
     puertasRearmar();
+    aperturaArranque = false;
     cierreTemporalEn = 0;
     cierreTemporalPendiente = false;
     if (abrir) puertasAbrir("orden web");
@@ -2591,7 +2917,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.22 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.28 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
@@ -2627,8 +2953,7 @@ void setup() {
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);   // rango ~0-3,1 V
 
-  pinMode(PIN_ANEMOMETRO, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_ANEMOMETRO), isrAnemometro, FALLING);
+  pinMode(PIN_ANEMOMETRO, INPUT);   // sin pull-up: falsearia el voltaje
   ultimaMedicionVientoMs = millis();
 
   if (!sht31.begin(SHT31_ADDR)) {
@@ -2669,6 +2994,7 @@ void setup() {
 
   // Autohoming: busca la referencia. Cerrar es lo unico permitido desde PT_ERROR.
   puertasCerrar("arranque");
+  aperturaArranque = true;
   Serial.println("Sistema listo - cerrando puertas (autohoming)");
 
   // Al final: desde aqui la web comparte el estado con loop()
@@ -2694,6 +3020,7 @@ void cicloControl() {
   actualizarCalibracion();
   aplicarProteccionViento();
   checkPulsadores();
+  checkAperturaArranque();
   checkCierreTemporal();
 
   unsigned long ahora = millis();

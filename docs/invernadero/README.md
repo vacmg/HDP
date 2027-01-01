@@ -20,7 +20,7 @@ Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Est�
 |---|---|
 | 01 | Parar puertas o válvula funciona siempre. La válvula es independiente de la calibración. Un toque de pulsador detiene la calibración. Tras parar, solo «Cerrar puertas», una pulsación larga o una nueva calibración reanudan el movimiento. |
 | 02 | La sobrecorriente se vigila desde los 200 ms, también en la rampa: 700 ms con los valores iniciales, frente a 1400 ms. Los atascos se cuentan por objetivo y, agotados los reintentos, el bloqueo dura hasta la orden de una persona o un reinicio. |
-| 03 | Con posición desconocida se cierra, se abre unos 2 s para comprobar que hay consumo y se vuelve a cerrar. Un cierre que no dura lo previsto se comprueba igual. Con viento alto, la apertura breve espera. |
+| 03 | Con posición desconocida se cierra, se abre unos 2 s para comprobar que hay consumo y se vuelve a cerrar. Un cierre que no dura lo previsto se comprueba igual. Se hace igual con viento fuerte (v2.26). |
 | 04 | Al arrancar la válvula se cierra siempre. Sin hora fiable no hay riego automático, que además se corta al acabar cada pulso aunque falle el reloj. Desde la v2.19, abierta a mano se cierra al ordenarlo o al pasar un tiempo configurable (30 min de fábrica). |
 | 05 | El riego automático exige una lectura de suelo reciente y dentro de lo calibrado. Si deja de haberla, cierra. Se rechazan umbrales inalcanzables y calibraciones sin margen. |
 | 06 | Ya no se graba la hora de compilación. El ajuste web se relee antes de darlo por bueno y cada minuto se comprueba que el reloj avanza. |
@@ -42,17 +42,17 @@ python3 docs/invernadero/probar_invernadero.py
 
 **Primera puesta en marcha, con el recorrido despejado y el agua vigilada:**
 
-1. Al arrancar, comprobar que la válvula cierra y que las puertas cierran, abren un poco y vuelven a cerrar.
+1. Al arrancar, comprobar que la válvula cierra y que las puertas cierran, abren un poco y vuelven a cerrar. Después se abren una vez durante la apertura temporal y se cierran (v2.21).
 2. Pulsar «Calibrar puertas». Hasta entonces, cada cierre termina con una apertura breve de comprobación. Hay que repetirlo al cambiar la velocidad o la rampa.
 3. Probar «Parar puertas» en cada sentido y durante la calibración.
 4. Simular un atasco con un obstáculo blando, nunca con personas, y medir el tiempo hasta el corte.
 5. Cortar la alimentación con la válvula a medio abrir y comprobar que cierra al volver.
 6. Ajustar «Tiempo máximo abierta a mano» y «Límite de riego automático al día».
 7. Comprobar la hora y ajustarla. Una hora provisional grabada por la v2.14 puede seguir pareciendo válida.
-8. Girar el anemómetro y ver que cambia el viento. Desconectar la sonda de suelo y ver si el panel lo detecta.
+8. El anemómetro da de 0 a 3,8 V y se lee por voltaje (v2.27). Ponerle un divisor de 10 kΩ y 22 kΩ: el ESP32 admite 3,3 V. Después, «Calibrar anemómetro», mejor comparando con otro. Desconectar la sonda de suelo y ver si el panel lo detecta.
 9. Con las puertas en marcha y varios móviles conectados, anotar el «ciclo máx.» del panel: debe quedar muy por debajo del tiempo de atasco (500 ms de fábrica).
 
-### Riego con PID · v2.22
+### Riego con PID · v2.28
 
 La válvula solo abre o cierra y el agua tarda en llegar al sensor, así que el PID trabaja por pulsos: calcula los minutos, riega, espera a que la humedad se asiente y vuelve a calcular. Solo dentro del horario y con la tierra por debajo del objetivo.
 
