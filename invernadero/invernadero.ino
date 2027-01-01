@@ -9,8 +9,8 @@
 //     Las respuestas salen en la pagina, sin ventanas emergentes.
 //
 //   CAMBIOS v2.16 (hallazgos 05-13 de docs/invernadero/README.md):
-//   - Usuario y clave web en credenciales.h (ver credenciales.ejemplo.h). Toda la web pide
-//     usuario y clave, y las ordenes exigen ademas la cabecera X-Invernadero.
+//   - Las ordenes web exigen la cabecera X-Invernadero, para rechazar las
+//     que envien otras paginas.
 //   - La web corre en su propia tarea: una conexion lenta no retrasa el control.
 //   - Riego: no abre sin una lectura de suelo valida y reciente.
 //   - RTC: ya no se graba la hora de compilacion; se comprueba que avanza.
@@ -101,10 +101,6 @@
 #include <math.h>
 #include <string.h>
 
-#if !__has_include("credenciales.h")
-#error "Falta credenciales.h: copia credenciales.ejemplo.h con ese nombre y pon tu clave web"
-#endif
-#include "credenciales.h"
 
 // ============================================================
 //   PINES  (ESP32-S3)
@@ -131,9 +127,9 @@ const int PIN_SCL = 17;
 const int PWM_FREQ = 20000;
 const int PWM_RES  = 8;
 
-// Red WiFi (punto de acceso)
-constexpr const char* AP_SSID  = "InvernaderoESP";
-constexpr const char* AP_PASS  = "CambiaMe_2026";   // minimo 8 caracteres
+// Red WiFi (punto de acceso). La pagina web no pide usuario/clave.
+const char* AP_SSID  = "InvernaderoESP";
+const char* AP_PASS  = "CambiaMe_2026";   // minimo 8 caracteres
 
 #define SHT31_ADDR 0x44   // cambia a 0x45 si tu modulo tiene el pin ADDR a VCC
 Adafruit_SHT31 sht31 = Adafruit_SHT31();
@@ -364,15 +360,6 @@ const unsigned long DEBOUNCE_ANEM_US = 2000;
 portMUX_TYPE muxAnem = portMUX_INITIALIZER_UNLOCKED;
 
 // Las funciones van despues de los tipos: el IDE inserta aqui sus prototipos.
-constexpr size_t largoTexto(const char* t) { return *t ? 1 + largoTexto(t + 1) : 0; }
-constexpr bool mismoTexto(const char* a, const char* b) {
-  return *a == *b && (*a == 0 || mismoTexto(a + 1, b + 1));
-}
-static_assert(largoTexto(CLAVE_WEB) >= 12, "CLAVE_WEB: minimo 12 caracteres");
-static_assert(!mismoTexto(AP_PASS, CLAVE_WEB), "La clave WiFi y CLAVE_WEB deben ser distintas");
-static_assert(!mismoTexto(CLAVE_WEB, "cambia-esta-clave-web"),
-              "Cambia la clave de ejemplo de credenciales.h");
-
 void IRAM_ATTR isrAnemometro() {
   unsigned long ahoraUs = micros();
   if (ahoraUs - ultimoPulsoUs >= DEBOUNCE_ANEM_US) {
@@ -2235,12 +2222,8 @@ void handleManual() {
 //   con el cerrojo cogido y la respuesta se envia despues de soltarlo.
 // ============================================================
 void atender(bool orden, void (*handler)()) {
-  if (!server.authenticate(USUARIO_WEB, CLAVE_WEB)) {
-    server.requestAuthentication();
-    return;
-  }
-  // Otra pagina abierta en el navegador puede enviar formularios con la clave
-  // recordada, pero no anadir esta cabecera.
+  // Otra pagina abierta en el navegador puede enviar formularios, pero no
+  // anadir esta cabecera.
   if (orden && server.header("X-Invernadero") != "1") {
     server.send(403, "text/plain", "Orden rechazada. Recarga la página del invernadero e inténtalo desde ahí.");
     return;
