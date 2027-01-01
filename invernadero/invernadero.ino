@@ -4,6 +4,8 @@
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
 //
 //   CAMBIOS v2.17:
+//   - Valvula: se mantiene alimentada mientras deba estar cerrada, porque la
+//     instalada se abre sola sin corriente. Al arrancar se cierra siempre.
 //   - Valvula: pines de abrir y cerrar intercambiados, segun el cableado real.
 //     El estado guardado antes no se usa: el primer arranque cierra.
 //   - Mensajes de la web: cada fallo de puertas explica el motivo y que hacer.
@@ -110,6 +112,10 @@
 // Segun el cableado real: hasta la v2.17 inicial estaban al reves (8 abrir, 9 cerrar)
 const int MOSFET_ABRIR  = 9;
 const int MOSFET_CERRAR = 8;
+// La valvula instalada se abre sola al quedarse sin corriente: hay que
+// alimentarla todo el tiempo que deba estar cerrada. Poner false solo si se
+// cambia por una que conserve la posicion. OJO: sin luz queda ABIERTA.
+const bool VALV_MANTENER_CERRADA = true;
 
 const int BTS_RPWM = 10;
 const int BTS_LPWM = 11;
@@ -705,6 +711,8 @@ void forzarCierreValvula() {
 
 // Detiene el motor de la valvula. NO corta el agua.
 void solicitarDetenerValvula() {
+  // Cerrada y alimentada: quitar la corriente la abriria
+  if (VALV_MANTENER_CERRADA && estadoValvula == VALV_DETENIDA_CERRADA) return;
   bool enMarcha = estadoValvula == VALV_ABRIENDO || estadoValvula == VALV_PAUSA_ANTES_ABRIR ||
                   valvulaCerrando();
   digitalWrite(MOSFET_ABRIR, LOW);
@@ -749,7 +757,7 @@ void actualizarValvula() {
       break;
     case VALV_CERRANDO:
       if (t >= duracionMovValvulaMs) {
-        digitalWrite(MOSFET_CERRAR, LOW);
+        if (!VALV_MANTENER_CERRADA) digitalWrite(MOSFET_CERRAR, LOW);
         estadoValvula = VALV_DETENIDA_CERRADA;
         guardarEstadoValvula(VALV_NVS_CERRADA);
       }
@@ -2110,6 +2118,8 @@ String avisoPuertasDetalle() {
 // Confirmacion de una orden manual ya aceptada.
 String respuestaManual(const String &accion) {
   if (accion == "detenerPuertas") return "Puertas paradas.";
+  if (accion == "detenerValvula" && estadoValvula == VALV_DETENIDA_CERRADA)
+    return "La válvula está cerrada y se mantiene así.";
   if (accion == "detenerValvula") return "Motor de la válvula parado. Esto no corta el agua.";
   if (accion == "cerrarValvula")  return "Cerrando válvula...";
   if (accion == "abrirValvula")
@@ -2343,9 +2353,11 @@ void setup() {
 
   cargarConfig();
   // Si la valvula no consta cerrada, se cierra sin esperar al RTC ni a la web.
-  if (estadoValvula != VALV_DETENIDA_CERRADA) {
-    Serial.println("Valvula sin cierre confirmado: cerrando");
-    solicitarCerrarValvula();
+  // Si necesita corriente para seguir cerrada, tras un corte de luz esta abierta
+  // aunque constase cerrada.
+  if (VALV_MANTENER_CERRADA || estadoValvula != VALV_DETENIDA_CERRADA) {
+    Serial.println("Valvula: cerrando al arrancar");
+    forzarCierreValvula();
   }
 
   // Tras un reinicio la posicion fisica de las puertas es desconocida:
