@@ -563,11 +563,29 @@ int main(int argc,char** argv){
         arrancar(); viento=7; corre(3); uint32_t p0=pulsosVientoTotal, t0=ultimaMedicionVientoMs; COMPRUEBA(t0>0xFF000000u);
         ESPERA(PT_CERRADAS,30); corre(30); uint32_t dp=pulsosVientoTotal-p0, dt=ultimaMedicionVientoMs-t0;
         COMPRUEBA(ultimaMedicionVientoMs<0xFF000000u && std::abs(dp*1000.0/dt-80)<0.5);
-        puertasPorHorario=true; guardarConfig(); int u=umbralVientoPuertas;
-        COMPRUEBA(config({{"vMps","0.1750"},{"vOff","0"}})==200); cargarConfig();
-        COMPRUEBA(mpsPorHz==0.175f && offsetMps==0 && puertasPorHorario && umbralVientoPuertas==u);
+        puertasPorHorario=true; guardarConfig(); int u=vientoMaxKmh;
+        COMPRUEBA(config({{"vKmh","0.6300"},{"vOffK","0"}})==200); cargarConfig();
+        COMPRUEBA(std::abs(mpsPorHz-0.175f)<1e-6 && offsetMps==0 && puertasPorHorario && vientoMaxKmh==u);
         corre(40); COMPRUEBA(std::abs(vientoActual-14)<0.3);
         COMPRUEBA(pide("/datos")==200 && server.cuerpo.find("\"anemP\":")!=string::npos);
+    } else if(caso=="18_viento_en_kmh"){
+        arrancarCerradas(); COMPRUEBA(vientoMaxKmh==54 && vientoHistKmh==11);
+        for(int k=2;k<=180;k++){ String t(k); COMPRUEBA(config({{"uVienK",t},{"hVienK","1"}})==200); // ningún valor cambia al guardar
+            vientoMaxKmh=0; cargarConfig(); COMPRUEBA(vientoMaxKmh==k && vientoHistKmh==1); }
+        COMPRUEBA(config({{"uVienK","45"},{"hVienK","10"}})==200 && umbralVientoPuertas==13 && histeresisViento==3);
+        for(const char* v:{"","abc","-1","181","4.5"}) COMPRUEBA(config({{"uVienK",v}})==400 && vientoMaxKmh==45 && vientoHistKmh==10);
+        COMPRUEBA(config({{"hVienK","45"}})==400 && vientoHistKmh==10);
+        COMPRUEBA(config({{"uViento","15"},{"vMps","0.0875"}})==200 && vientoMaxKmh==45 && std::abs(mpsPorHz-0.0875f)<1e-6); // página antigua: m/s, se ignora
+        Preferences::averiada=true; COMPRUEBA(config({{"uVienK","90"}})==500 && vientoMaxKmh==45); Preferences::averiada=false;
+        // Una versión anterior cambia los m/s del bloque: mandan ellos
+        umbralVientoPuertas=20; { ConfigGuardada c; memcpy(&c,Preferences::cfg.data(),sizeof c); for(int i=0;i<N_INT;i++) if(CAMPOS_INT[i].valor==&umbralVientoPuertas) c.enteros[i]=20;
+            Preferences::cfg.assign((char*)&c,sizeof c); } cargarConfig(); COMPRUEBA(vientoMaxKmh==72 && vientoHistKmh==11);
+        for(const char* k:{"uVienK","hVienK"}) Preferences::valores.erase(k); cargarConfig(); COMPRUEBA(vientoMaxKmh==72); // viene de la v2.23
+        // Cierra a partir de 45 km/h reales, no antes
+        COMPRUEBA(config({{"uVienK","45"},{"hVienK","10"}})==200);
+        viento=44/3.6; web("abrirPuertas"); ESPERA(PT_ABIERTAS,10); corre(60); COMPRUEBA(!vientoAlto && estadoPuertas==PT_ABIERTAS);
+        viento=46.5/3.6; corre(10); COMPRUEBA(vientoAlto); corre(15); COMPRUEBA(pos==0);
+        viento=37/3.6; corre(60); COMPRUEBA(vientoAlto); viento=33/3.6; corre(60); COMPRUEBA(!vientoAlto);
     } else if(caso=="14_valvula_de_rele"){
         // Un tiempo de recorrido guardado de antes no retrasa el estado
         arrancarCerradas(); corre(25); duracionValvula=120; COMPRUEBA(guardarConfig());
