@@ -39,7 +39,7 @@ def bloque(texto, inicio, fin, nuevo):
     return texto[:i] + nuevo + texto[texto.index(fin, i) + len(fin):]
 
 
-P = cambiar(P, "enum { LOW,", "#define pdMS_TO_TICKS(x) (x)\nusing std::isfinite;\nenum { LOW,")
+P = cambiar(P, "enum { LOW,", "#define pdMS_TO_TICKS(x) (x)\n#define INPUT 1\nusing std::isfinite;\nenum { LOW,")
 P = cambiar(P, "void ledcWrite(int p,int v){pwm[p]=v;}", "bool pwmFalla=false, canalFalla=false;\nbool ledcWrite(int p,int v){pwm[p]=v; return !pwmFalla;}")
 P = cambiar(P, "void ledcAttach(int,int,int){}", "bool ledcAttach(int,int,int){return !canalFalla;}")
 P = cambiar(P, "struct { void begin(int,int){} } Wire;",
@@ -79,6 +79,7 @@ struct Preferences {
     int getInt(string k,int v){return valores.count(k)?valores.at(k):v;}
     bool getBool(string k,bool v){return getInt(k,v);}
     float getFloat(string k,float v){return reales.count(k)?reales.at(k):v;}
+    size_t putFloat(string k,float v){if(averiada)return 0; reales[k]=v; return 4;}
     size_t putInt(string k,int v){if(averiada)return 0; valores[k]=v; return 4;}
     size_t getBytesLength(string){return cfg.size();}
     size_t getBytes(string,void* d,size_t n){memcpy(d,cfg.data(),n); return n;}
@@ -104,7 +105,8 @@ int actuadores=2;                // consumo de marcha, 1 A cada uno
 bool sinMedida=false;
 bool muelle=false;               // válvula que se abre sola sin corriente
 double agua=0;                   // válvula: 0 cerrada, 1 abierta, 15 s de carrera
-bool simViento=false; double viento=0, pulsosPend=0; // m/s
+bool simViento=false; double viento=0; // m/s
+double kmhV=57, ceroV=0; bool alterna=false; // anemómetro: km/h por voltio en el pin
 const double RECORRIDO=3700;
 
 double amperios(){
@@ -116,6 +118,11 @@ double amperios(){
     return actuadores;
 }
 int analogReadMilliVolts(int pin){
+    if(pin==PIN_ANEMOMETRO){
+        double v=ceroV+(simViento?20:viento)*3.6/kmhV;
+        if(alterna) v*=M_PI*sin(ms*0.2325);   // 37 Hz, misma media con los negativos a cero
+        return std::clamp((int)lround(v*1000),0,3100);
+    }
     if(sinMedida) return 0;
     bool activo = pin==PIN_R_IS ? pwm[BTS_RPWM]>0 : pwm[BTS_LPWM]>0;
     return activo ? (int)(amperios()*85) : 0;
@@ -129,8 +136,6 @@ double maxPos=0;
 void paso(){
     ms+=10;
     RTC_DS3231::segundos+=0.01;
-    pulsosPend+=(simViento?20:viento)/0.0875*0.01;
-    pulsosAnemometro+=(int)pulsosPend; pulsosPend-=(int)pulsosPend;
     loop();
     int a=pwm[BTS_RPWM], c=pwm[BTS_LPWM], s=a?1:c?-1:0;
     COMPRUEBA(!(a&&c));
@@ -431,7 +436,7 @@ int main(int argc,char** argv){
     } else if(caso=="08_filtro_monotono"){
         double antes=1e9;
         for(int f=0;f<=100;f+=10){ vientoSuavizado=f; vientoFiltrado=0; vientoInicializado=true;
-            ultimaMedicionVientoMs=ms; ms+=1000; pulsosAnemometro=100; muestrearViento();
+            ultimaMedicionVientoMs=ms; ms+=1000; anemSuma=500; anemLecturas=1; muestrearViento();
             COMPRUEBA(vientoFiltrado<antes); antes=vientoFiltrado; }
     } else if(caso=="08_no_abre_sin_medida"){
         arrancarCerradas(); vientoInicializado=false; ultimaMedicionVientoMs=ms;
@@ -555,16 +560,25 @@ int main(int argc,char** argv){
         corre(60); COMPRUEBA(estadoPuertas==PT_CERRADAS && pos==0 && !aperturaArranque && cierreTemporalEn==0);
     } else if(caso=="15_arranque_averiado"){
         obsAbrir=0.0; obsCerrar=0.5; pos=0.5; setup(); corre(200); COMPRUEBA(pos==0.5 && estadoPuertas==PT_ERROR);
-    } else if(caso=="17_calibrar_anemometro"){
-        // La cuenta que usa el asistente no pierde pulsos y cruza el desbordamiento de millis()
-        arrancar(); viento=7; corre(3); uint32_t p0=pulsosVientoTotal, t0=ultimaMedicionVientoMs; COMPRUEBA(t0>0xFF000000u);
-        ESPERA(PT_CERRADAS,30); corre(30); uint32_t dp=pulsosVientoTotal-p0, dt=ultimaMedicionVientoMs-t0;
-        COMPRUEBA(ultimaMedicionVientoMs<0xFF000000u && std::abs(dp*1000.0/dt-80)<0.5);
+    } else if(caso=="17_anemometro_por_voltaje"){
+        // Continua o alterna, con reposo distinto de cero, y cruzando el desbordamiento de millis()
+        alterna=atoi(argv[3])==1; kmhV=atoi(argv[3])==2?100:57; ceroV=atoi(argv[3])==2?0.4:0;
+        arrancar(); viento=7; corre(3); uint32_t s0=anemMvTotal, n0=anemVentanas; COMPRUEBA(ultimaMedicionVientoMs>0xFF000000u);
+        ESPERA(PT_CERRADAS,40); corre(30); double media=(uint32_t)(anemMvTotal-s0)/(double)(uint32_t)(anemVentanas-n0)/1000;
+        COMPRUEBA(ultimaMedicionVientoMs<0xFF000000u && std::abs(media-(ceroV+25.2/kmhV))<0.01);
         puertasPorHorario=true; guardarConfig(); int u=vientoMaxKmh;
-        COMPRUEBA(config({{"vKmh","0.6300"},{"vOffK","0"}})==200); cargarConfig();
-        COMPRUEBA(std::abs(mpsPorHz-0.175f)<1e-6 && offsetMps==0 && puertasPorHorario && vientoMaxKmh==u);
-        corre(40); COMPRUEBA(std::abs(vientoActual-14)<0.3);
-        COMPRUEBA(pide("/datos")==200 && server.cuerpo.find("\"anemP\":")!=string::npos);
+        COMPRUEBA(config({{"vKmhV",String((float)kmhV,2)},{"vCeroV",String((float)ceroV,3)}})==200); kmhPorVoltio=anemCeroV=9; cargarConfig();
+        COMPRUEBA(std::abs(kmhPorVoltio-kmhV)<0.01 && std::abs(anemCeroV-ceroV)<0.001 && puertasPorHorario && vientoMaxKmh==u);
+        corre(40); COMPRUEBA(std::abs(vientoActual*3.6-25.2)<1);
+        viento=0; corre(60); COMPRUEBA(vientoActual<0.1);
+        puertasPorHorario=false; web("abrirPuertas"); ESPERA(PT_ABIERTAS,20); viento=16; corre(12); COMPRUEBA(vientoAlto && estadoPuertas!=PT_ABIERTAS); ESPERA(PT_CERRADAS,30);
+        for(const char* v:{"","abc","-1","1001"}) COMPRUEBA(config({{"vKmhV",v}})==400 && std::abs(kmhPorVoltio-kmhV)<0.01);
+        COMPRUEBA(pide("/datos")==200 && server.cuerpo.find("\"anemCal\":true")!=string::npos);
+    } else if(caso=="17_voltaje_fuera_de_rango"){
+        // Calibrado de modo que el límite no cabe en lo que mide la placa: el tope cuenta como viento fuerte
+        arrancarCerradas(); COMPRUEBA(config({{"vKmhV","10"}})==200); kmhV=10;
+        web("abrirPuertas"); ESPERA(PT_ABIERTAS,20); viento=20/3.6; corre(60); COMPRUEBA(!vientoAlto);
+        viento=60/3.6; corre(10); COMPRUEBA(vientoAlto); ESPERA(PT_CERRADAS,20); COMPRUEBA(pos==0);
     } else if(caso=="18_viento_en_kmh"){
         arrancarCerradas(); COMPRUEBA(vientoMaxKmh==54 && vientoHistKmh==11);
         for(int k=2;k<=180;k++){ String t(k); COMPRUEBA(config({{"uVienK",t},{"hVienK","1"}})==200); // ningún valor cambia al guardar
@@ -572,7 +586,7 @@ int main(int argc,char** argv){
         COMPRUEBA(config({{"uVienK","45"},{"hVienK","10"}})==200 && umbralVientoPuertas==13 && histeresisViento==3);
         for(const char* v:{"","abc","-1","181","4.5"}) COMPRUEBA(config({{"uVienK",v}})==400 && vientoMaxKmh==45 && vientoHistKmh==10);
         COMPRUEBA(config({{"hVienK","45"}})==400 && vientoHistKmh==10);
-        COMPRUEBA(config({{"uViento","15"},{"vMps","0.0875"}})==200 && vientoMaxKmh==45 && std::abs(mpsPorHz-0.0875f)<1e-6); // página antigua: m/s, se ignora
+        COMPRUEBA(config({{"uViento","15"},{"vMps","0.5"},{"vKmh","0.5"}})==200 && vientoMaxKmh==45 && kmhPorVoltio==0 && std::abs(mpsPorHz-0.0875f)<1e-6); // página antigua: m/s, se ignora
         Preferences::averiada=true; COMPRUEBA(config({{"uVienK","90"}})==500 && vientoMaxKmh==45); Preferences::averiada=false;
         // Una versión anterior cambia los m/s del bloque: mandan ellos
         umbralVientoPuertas=20; { ConfigGuardada c; memcpy(&c,Preferences::cfg.data(),sizeof c); for(int i=0;i<N_INT;i++) if(CAMPOS_INT[i].valor==&umbralVientoPuertas) c.enteros[i]=20;
@@ -596,7 +610,7 @@ int main(int argc,char** argv){
 
 SIMPLES = set(re.findall(r'caso=="([01]\d_\w+)"', PRUEBAS))
 # Casos que se repiten variando un instante o una posición; 77 = fuera de rango
-BARRIDOS = {"03_viento_al_arrancar": range(0, 5), "01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": range(0, 120),
+BARRIDOS = {"17_anemometro_por_voltaje": range(0, 3), "03_viento_al_arrancar": range(0, 5), "01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": range(0, 120),
             "03_arranque_en_cualquier_posicion": range(0, 51), "03_perdida_de_senal": range(0, 130),
             "03_inversion_a_medias": range(0, 45),
             "03_perdida_cerrando": range(0, 60), "03_perdida_cerrando_sin_calibrar": range(0, 130), "04_corte": range(0, 70),
