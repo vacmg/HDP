@@ -323,25 +323,28 @@ int main(int argc,char** argv){
         COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
     } else if(caso=="04_reloj_perdido_regando"){
         rtc.fecha.hora=10; arrancar(); COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)==false);
-        suelo=4095; COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)); COMPRUEBA(agua==1);
+        suelo=4095; COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)); corre(16); COMPRUEBA(agua==1);
         rtc.fecha.hora=165; corre(30); COMPRUEBA(agua==0);
         corre(300); COMPRUEBA(agua==0);
     } else if(caso=="04_limite_de_tiempo"){
-        suelo=4095; rtc.fecha.hora=10; maxRiegoMin=120; arrancar();
-        COMPRUEBA(hasta([]{return agua==1;},60)); corre(120*60-60); COMPRUEBA(agua==1);
+        // El reloj simulado no sale de la franja: salta la seguridad a los 65 min
+        suelo=4095; rtc.fecha.hora=10; arrancar(); COMPRUEBA(limiteRiegoMin()==65);
+        COMPRUEBA(hasta([]{return agua==1;},60)); corre(64*60-20); COMPRUEBA(agua==1);
         corre(120); COMPRUEBA(agua==0 && riegoBloqueado); corre(1500); COMPRUEBA(agua==0);
         rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(40); COMPRUEBA(agua==1); // franja siguiente
+        onHora=22; offHora=2; COMPRUEBA(limiteRiegoMin()==245);
     } else if(caso=="04_abierta_a_mano"){
         rtc.fecha.hora=10; suelo=1200; arrancarCerradas(); corre(25); COMPRUEBA(config({{"tMan","10"}})==200); // horario, tierra mojada
         web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoManual);
         web("abrirValvula"); corre(5*60); web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); // pulsar renueva
-        suelo=4095; web("cerrarValvula"); corre(135); COMPRUEBA(agua==0);  // 20 s de cierre + 120 de espera
+        suelo=4095; web("cerrarValvula"); corre(118); COMPRUEBA(agua==0);  // 120 s de espera
         corre(40); COMPRUEBA(agua==1 && !riegoManual);                     // vuelve al automático
         suelo=1200; corre(40); COMPRUEBA(agua==0);                         // que cierra por humedad
         suelo=4095; corre(40); COMPRUEBA(agua==1); rtc.fecha.hora=15; corre(40); COMPRUEBA(agua==0); // y por horario
-        maxRiegoMin=5; tiempoManualMin=20; web("abrirValvula"); corre(19*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoBloqueado);
+        tiempoManualMin=90; web("abrirValvula"); corre(89*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoBloqueado);
     } else if(caso=="12_migra_versiones_1_y_2"){
-        arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"maxR","90"},{"tMan","7"},{"cAtas","7.5"}})==200);
+        arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"tMan","7"},{"cAtas","7.5"}})==200);
+        maxRiegoMin=90; guardarConfig();
         string bueno=Preferences::cfg; size_t pos=offsetof(ConfigGuardada,decimales)-4;
         for(int v=1;v<=2;v++){ string viejo=bueno; viejo.erase(pos,4); memcpy(&viejo[0],&v,4); Preferences::cfg=viejo;
             for(int i=0;i<2;i++){ umbralHumedad=tiempoManualMin=maxRiegoMin=1; corrienteAtasco=1; cargarConfig();
@@ -350,10 +353,6 @@ int main(int argc,char** argv){
     } else if(caso=="04_parar_y_recuperar"){
         arrancarCerradas(); corre(25); web("abrirValvula"); corre(6); web("detenerValvula");
         double q=agua; COMPRUEBA(q>0.2 && q<1); corre(25); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
-    } else if(caso=="04_duracion_editada_cerrando"){
-        arrancarCerradas(); corre(25); web("abrirValvula"); corre(25); web("cerrarValvula"); corre(3);
-        COMPRUEBA(config({{"durV","1"}})==200); corre(1);
-        COMPRUEBA(estadoValvula==VALV_CERRANDO); corre(18); COMPRUEBA(agua==0);
     } else if(caso=="04_cierre_manual_siempre_actua"){
         arrancarCerradas(); corre(25); COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA);
         agua=0.5; web("cerrarValvula"); corre(25); COMPRUEBA(agua==0); // movida a mano
@@ -485,13 +484,13 @@ int main(int argc,char** argv){
             COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA); Preferences::valores={{"estV3",0}}; }
     } else if(caso=="12_rechaza_invalidos"){
         arrancarCerradas(); auto cfg=Preferences::cfg;
-        for(const char* v:{"","abc","12x","nan","inf","-1","121","2.5"}) COMPRUEBA(config({{"durV","30"},{"tRec",v}})==400);
-        for(const char* v:{"","nan","inf","0","31"}) COMPRUEBA(config({{"durV","30"},{"cAtas",v}})==400);
+        for(const char* v:{"","abc","12x","nan","inf","-1","121","2.5"}) COMPRUEBA(config({{"uHum","50"},{"tRec",v}})==400);
+        for(const char* v:{"","nan","inf","0","31"}) COMPRUEBA(config({{"uHum","50"},{"cAtas",v}})==400);
         COMPRUEBA(config({{"cMin","5"},{"cAtas","2"}})==400);
-        COMPRUEBA(duracionValvula==20 && corrienteAtasco==6.0f && Preferences::cfg==cfg);
+        COMPRUEBA(umbralHumedad==40 && corrienteAtasco==6.0f && Preferences::cfg==cfg);
     } else if(caso=="12_fallo_al_guardar"){
         arrancarCerradas(); Preferences::averiada=true;
-        COMPRUEBA(config({{"durV","30"}})==500 && duracionValvula==20);
+        COMPRUEBA(config({{"uHum","50"}})==500 && umbralHumedad==40);
     } else if(caso=="12_nvs_aleatoria"){
         // Cualquier contenido acaba en una configuración que la web aceptaría
         srand(atoi(argv[3])); ConfigGuardada c;
@@ -540,13 +539,12 @@ int main(int argc,char** argv){
         web("abrirValvula"); corre(30); COMPRUEBA(agua==1 && estadoValvula==VALV_DETENIDA_ABIERTA && gpio[MOSFET_ABRIR] && !gpio[MOSFET_CERRAR]);
         corre(200); COMPRUEBA(agua==1); web("cerrarValvula"); corre(30);
         COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA); corre(300); COMPRUEBA(agua==0);
-    } else if(caso=="14_valvula_lenta"){
-        // Con 120 s de recorrido y 120 s de pausa manual tiene que verse abierta
-        arrancarCerradas(); corre(25); COMPRUEBA(config({{"durV","120"}})==200);
-        COMPRUEBA(web("abrirValvula")==200); corre(1); COMPRUEBA(valvulaRestaSeg()==120);
-        corre(121); COMPRUEBA(estadoValvula==VALV_DETENIDA_ABIERTA && valvulaRestaSeg()==0);
-        corre(100); COMPRUEBA(estadoValvula==VALV_DETENIDA_ABIERTA);
-        web("cerrarValvula"); corre(122); COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA);
+    } else if(caso=="14_valvula_de_rele"){
+        // Un tiempo de recorrido guardado de antes no retrasa el estado
+        arrancarCerradas(); corre(25); duracionValvula=120; COMPRUEBA(guardarConfig());
+        web("abrirValvula"); corre(2); COMPRUEBA(estadoValvula==VALV_DETENIDA_ABIERTA && gpio[MOSFET_ABRIR]);
+        web("cerrarValvula"); corre(2); COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA && gpio[MOSFET_CERRAR]);
+        COMPRUEBA(overrideRestaSeg(ovRiego)>=118 && overrideRestaSeg(ovRiego)<=121);
     } else return 2;
     std::cout<<std::flush;
 }
