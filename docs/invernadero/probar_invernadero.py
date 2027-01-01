@@ -135,7 +135,7 @@ void paso(){
     int a=pwm[BTS_RPWM], c=pwm[BTS_LPWM], s=a?1:c?-1:0;
     COMPRUEBA(!(a&&c));
     COMPRUEBA(!(gpio[MOSFET_ABRIR]&&gpio[MOSFET_CERRAR]));
-    if(estadoPuertas==PT_ERROR||estadoPuertas==PT_ESPERA_REFERENCIA) COMPRUEBA(!s && !gpio[BTS_REN]);
+    if(estadoPuertas==PT_ERROR) COMPRUEBA(!s && !gpio[BTS_REN]);
     if(s){
         if(!girando && s==1) arranquesAbrir++;
         if(ultimoSentido && s!=ultimoSentido) COMPRUEBA((uint32_t)(ms-apagado)>=290);
@@ -300,13 +300,18 @@ int main(int argc,char** argv){
         COMPRUEBA(recorridoAbrirMs==0 && recorridoCerrarMs==0);
         web("abrirPuertas"); ESPERA(PT_ABIERTAS,10); web("cerrarPuertas"); ESPERA(PT_CERRADAS,30); COMPRUEBA(pos==0);
     } else if(caso=="03_viento_al_arrancar"){
-        simViento=true; arrancar(); corre(60);
-        COMPRUEBA(estadoPuertas==PT_ESPERA_REFERENCIA && maxPos==0);
-        simViento=false; ESPERA(PT_CERRADAS,60); COMPRUEBA(pos==0);
+        // Se dan por cerradas sin abrir, y no queda nada pendiente para cuando amaine
+        simViento=true; pos=atoi(argv[3])/4.0; double ini=pos; arrancar(); ESPERA(PT_CERRADAS,15); COMPRUEBA(pos==0 && maxPos<=ini);
+        arranquesAbrir=0; simViento=false; corre(120); COMPRUEBA(!arranquesAbrir && estadoPuertas==PT_CERRADAS);
+    } else if(caso=="03_perdida_con_viento"){
+        // Se pierde la medida de corriente en cualquier punto de un cierre por viento: cierra igual
+        arrancarCerradas(); web("abrirPuertas"); ESPERA(PT_ABIERTAS,15); simViento=true;
+        COMPRUEBA(hasta([]{return pwm[BTS_LPWM]>0;},10)); corre(atoi(argv[3])/10.0); sinMedida=true;
+        corre(20); COMPRUEBA(pos==0 && estadoPuertas==PT_CERRADAS);
     } else if(caso=="03_viento_en_sondeo"){
         arrancar(); vientoSuavizado=0; ultimaMedicionVientoMs=ms; COMPRUEBA(hasta([]{return refFase==REF_SONDEO&&pwm[BTS_RPWM]>50;},10));
         ultimaMedicionVientoMs=ms; simViento=true; corre(1.2); COMPRUEBA(!pwm[BTS_RPWM]); corre(20);
-        COMPRUEBA(pos==0 && estadoPuertas==PT_ESPERA_REFERENCIA);
+        COMPRUEBA(pos==0 && estadoPuertas==PT_CERRADAS);
     } else if(caso=="03_inversion_a_medias"){
         arrancarCerradas(); web("abrirPuertas"); corre(atoi(argv[3])/10.0);
         if(estadoPuertas==PT_ABIERTAS) return 77;
@@ -546,11 +551,9 @@ int main(int argc,char** argv){
         arranquesAbrir=0; corre(manualOverrideSeg+120); COMPRUEBA(!arranquesAbrir && !overrideActivo(ovPuertas)); // una vez
         sht31.t=35; puertasPorHorario=false; corre(200); COMPRUEBA(pos==1);   // el automático vuelve a mandar
     } else if(caso=="15_arranque_con_viento"){
-        // Con viento no se abre; al calmarse termina la comprobación y entonces sí
-        pos=0.5; simViento=true; setup(); corre(90); COMPRUEBA(pos==0 && !arranquesAbrir && aperturaArranque);
-        simViento=false; ESPERA(PT_ABIERTAS,200); ESPERA(PT_CERRADAS,60);
-        // Viento justo al quedar cerradas: se anula
-        aperturaArranque=true; vientoAlto=true; checkAperturaArranque(); COMPRUEBA(!aperturaArranque && estadoPuertas==PT_CERRADAS);
+        // Con viento se cierran y la apertura inicial se anula
+        pos=0.5; simViento=true; setup(); corre(90); COMPRUEBA(pos==0 && !arranquesAbrir && !aperturaArranque && estadoPuertas==PT_CERRADAS);
+        simViento=false; corre(200); COMPRUEBA(!arranquesAbrir);
     } else if(caso=="15_arranque_anulado"){
         setup(); corre(1); int n=atoi(argv[3]);
         if(n==0) web("cerrarPuertas"); else if(n==1) web("detenerPuertas"); else return 77;
@@ -584,7 +587,7 @@ int main(int argc,char** argv){
         // Cierra a partir de 45 km/h reales, no antes
         COMPRUEBA(config({{"uVienK","45"},{"hVienK","10"}})==200);
         viento=44/3.6; web("abrirPuertas"); ESPERA(PT_ABIERTAS,10); corre(60); COMPRUEBA(!vientoAlto && estadoPuertas==PT_ABIERTAS);
-        viento=46.5/3.6; corre(10); COMPRUEBA(vientoAlto); corre(15); COMPRUEBA(pos==0);
+        viento=46.5/3.6; corre(10); COMPRUEBA(vientoAlto); ESPERA(PT_CERRADAS,15); COMPRUEBA(pos==0);
         viento=37/3.6; corre(60); COMPRUEBA(vientoAlto); viento=33/3.6; corre(60); COMPRUEBA(!vientoAlto);
     } else if(caso=="14_valvula_de_rele"){
         // Un tiempo de recorrido guardado de antes no retrasa el estado
@@ -599,7 +602,7 @@ int main(int argc,char** argv){
 
 SIMPLES = set(re.findall(r'caso=="([01]\d_\w+)"', PRUEBAS))
 # Casos que se repiten variando un instante o una posición; 77 = fuera de rango
-BARRIDOS = {"01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": range(0, 120),
+BARRIDOS = {"03_viento_al_arrancar": range(0, 5), "03_perdida_con_viento": range(0, 45), "01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": range(0, 120),
             "03_arranque_en_cualquier_posicion": range(0, 51), "03_perdida_de_senal": range(0, 130),
             "03_inversion_a_medias": range(0, 45),
             "03_perdida_cerrando": range(0, 60), "03_perdida_cerrando_sin_calibrar": range(0, 130), "04_corte": range(0, 70),
