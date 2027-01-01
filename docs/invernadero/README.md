@@ -49,7 +49,7 @@ python3 docs/invernadero/probar_invernadero.py
 5. Cortar la alimentación con la válvula a medio abrir y comprobar que cierra al volver.
 6. Ajustar «Tiempo máximo abierta a mano».
 7. Comprobar la hora y ajustarla. Una hora provisional grabada por la v2.14 puede seguir pareciendo válida.
-8. Girar el anemómetro y ver que cambia el viento. Desconectar la sonda de suelo y ver si el panel lo detecta.
+8. Calibrar el viento con «Calibrar anemómetro» (v2.23), mejor comparando con otro anemómetro. Desconectar la sonda de suelo y ver si el panel lo detecta.
 9. Con las puertas en marcha y varios móviles conectados, anotar el «ciclo máx.» del panel: debe quedar muy por debajo del tiempo de atasco (500 ms de fábrica).
 
 ## Alcance y evidencia

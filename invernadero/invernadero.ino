@@ -1,7 +1,13 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.21 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.23 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
+//
+//   CAMBIOS v2.23:
+//   - Asistente web para calibrar el anemometro: comprueba los pulsos por
+//     vuelta y calcula los m/s por Hz comparando con otro anemometro, con el
+//     dato del fabricante o con el tamano de las cazoletas.
+//     (La v2.22 es el riego con PID, en su propia rama.)
 //
 //   CAMBIOS v2.21:
 //   - Al arrancar, cuando las puertas terminan de comprobar que estan
@@ -387,6 +393,7 @@ volatile unsigned long pulsosAnemometro = 0;
 volatile unsigned long ultimoPulsoUs    = 0;
 unsigned long ultimaMedicionVientoMs    = 0;
 const unsigned long DEBOUNCE_ANEM_US = 2000;
+unsigned long pulsosVientoTotal = 0;   // desde el arranque, para el asistente de calibracion
 
 portMUX_TYPE muxAnem = portMUX_INITIALIZER_UNLOCKED;
 
@@ -687,6 +694,7 @@ float leerViento() {
   pulsos = pulsosAnemometro;
   pulsosAnemometro = 0;
   portEXIT_CRITICAL(&muxAnem);
+  pulsosVientoTotal += pulsos;
   if (pulsos > 0) ultimoPulsoVistoMs = ahora;
 
   unsigned long dtMs = ahora - ultimaMedicionVientoMs;
@@ -1716,6 +1724,12 @@ input[type=number]{width:80px}
 .val.mal{color:#ff5252}
 #resp{position:fixed;left:15px;right:15px;bottom:15px;padding:12px 15px;border-radius:8px;background:#2e7d32;color:#fff;box-shadow:0 2px 10px #000;cursor:pointer}
 #resp.err{background:#b71c1c}
+#asist{position:fixed;inset:0;overflow:auto;background:#1e1e1e;padding:15px}
+#asist .card{max-width:560px;margin:0 auto}
+#asist p{line-height:1.45}
+#asist button{margin:4px 6px 4px 0}
+.btn-gris{background:#555;color:#fff}
+.btn-gris:hover{background:#666}
 .caducado .val{color:#777;text-decoration:line-through}
 </style></head><body>
 <h1>🌱 Invernadero</h1>
@@ -1841,6 +1855,7 @@ al aire (seco) y con el sensor en agua/tierra muy mojada (húmedo), y pon esos n
 <div class="row">Suelo DRY (raw en aire, seco): <input type="number" name="sDry" min="0" max="4095" value="%SDRY%"></div>
 <div class="row">Suelo WET (raw en agua, húmedo): <input type="number" name="sWet" min="0" max="4095" value="%SWET%"></div>
 <small>Una lectura muy fuera de estos valores se trata como avería y no se riega. Con el seco cerca de 4095 no se puede detectar un cable cortado.</small>
+<div class="row"><button type="button" onclick="anemAbrir()">🌬️ Calibrar anemómetro</button></div>
 <div class="row">Viento: m/s por Hz <input type="number" name="vMps" step="0.0001" min="0.001" max="10" value="%VMPS%"></div>
 <div class="row">Viento: offset m/s <input type="number" name="vOff" step="0.01" min="-10" max="10" value="%VOFF%"></div>
 <div class="row">Suavizado viento (%): <input type="number" name="vWind" min="0" max="100" value="%VWIND%"></div>
@@ -1860,6 +1875,61 @@ al aire (seco) y con el sensor en agua/tierra muy mojada (húmedo), y pon esos n
 </div>
 </form>
 
+<div id="asist" role="dialog" aria-modal="true" aria-labelledby="asT" hidden><div class="card">
+<h2 id="asT" tabindex="-1">🌬️ Calibrar anemómetro</h2>
+
+<div data-paso="giro">
+<p><b>Paso 1 de 3. Comprobar que gira.</b> Pulsa «Empezar», espera el aviso y dale a mano <b>10 vueltas completas</b>, despacio. Una marca de cinta en una cazoleta ayuda a contarlas. Si hay viento, sujétalo antes y después.</p>
+<button type="button" id="asEmpezar" onclick="anemGiro()">Empezar</button>
+<button type="button" id="asGirado" onclick="anemGirado()" hidden>Ya he dado 10 vueltas</button>
+</div>
+
+<div data-paso="metodo">
+<p><b>Paso 2 de 3. Elige según lo que tengas a mano.</b></p>
+<p><button type="button" onclick="anemPaso('ref')">Tengo un anemómetro de mano</button><br><small>Lo más fiable. Hace falta un día con viento.</small></p>
+<p><button type="button" onclick="anemPaso('med')">Tengo una cinta métrica</button><br><small>Rápido y sin viento, pero aproximado: puede desviarse un 20 % o más.</small></p>
+<p><button type="button" onclick="anemPaso('fab')">Tengo la hoja del fabricante</button><br><small>Hay que buscar cuántos pulsos o vueltas da con cada velocidad.</small></p>
+</div>
+
+<div data-paso="ref">
+<p>Pon el otro anemómetro al lado y a la misma altura. Pulsa «Medir 30 segundos», fíjate en su <b>velocidad media</b> durante ese tiempo y escríbela al terminar.</p>
+<p><small>Haz 2 o 3 medidas con viento de más de 3 m/s (11 km/h). Cuanto más viento, mejor. La protección sigue activa: las puertas pueden cerrarse.</small></p>
+<button type="button" id="asMedir" onclick="anemMedir()">Medir 30 segundos</button>
+<div id="asRef" hidden><div class="row">Media del otro anemómetro: <input type="number" id="asRefV" min="0" step="0.1">
+<select id="asRefU"><option value="1">m/s</option><option value="3.6">km/h</option></select></div>
+<button type="button" onclick="anemAnotar()">Añadir medida</button></div>
+<div id="asLista"></div>
+<div id="asRefFin" hidden><button type="button" onclick="anemRefFin()">Calcular</button>
+<button type="button" class="btn-gris" onclick="anemBorrar()">Borrar medidas</button></div>
+</div>
+
+<div data-paso="fab">
+<p>Copia el dato del fabricante. Por ejemplo: «1 pulso por segundo = 2,4 km/h» o «1 vuelta por segundo = 1,75 m/s».</p>
+<div class="row"><input type="number" id="asFabN" min="0" step="any" value="1"> <select id="asFabT"><option value="p">pulsos por segundo</option><option value="v">vueltas por segundo</option></select></div>
+<div class="row">equivale a <input type="number" id="asFabV" min="0" step="any"> <select id="asFabU"><option value="1">m/s</option><option value="3.6">km/h</option></select></div>
+<button type="button" onclick="anemFab()">Calcular</button>
+</div>
+
+<div data-paso="med">
+<p>Mide en centímetros desde el <b>eje de giro</b> hasta el <b>centro de una cazoleta</b>.</p>
+<div class="row">Distancia (cm): <input type="number" id="asMed" min="1" max="50" step="0.1"></div>
+<button type="button" onclick="anemMed()">Calcular</button>
+</div>
+
+<div data-paso="fin">
+<p><b>Paso 3 de 3. Revisar y guardar.</b></p>
+<p id="asRes"></p>
+<button type="button" id="asGuardar" onclick="anemGuardar()">Guardar calibración</button>
+</div>
+
+<div data-paso="hecho">
+<p>✅ <b>Anemómetro calibrado.</b> Compara el viento de la pantalla con el real durante unos días de viento.</p>
+</div>
+
+<p id="asMsg" role="status"></p>
+<button type="button" class="btn-gris" id="asAtras" onclick="anemAtras()">Atrás</button>
+<button type="button" class="btn-gris" onclick="anemCerrar()" id="asCerrar">Cancelar</button>
+</div></div>
 <script>
 var ultimoOK = Date.now(), REFRESCO = %IWEBJS%;
 function el(id){ return document.getElementById(id); }
@@ -1957,6 +2027,7 @@ function actualizar(){
   fetch('/datos',{signal:corte.signal}).then(r=>{ if(!r.ok) throw r.status; return r.json(); }).then(d=>{
     ultimoOK = Date.now();
     comprobarConexion();
+    anemDato(d);
     el('hora').innerText = d.hora;
     el('suelo').innerText = d.sueloOK ? d.suelo + '%' : '--%';
     el('sueloRaw').innerText = d.sueloRaw;
@@ -1990,6 +2061,140 @@ function comprobarConexion(){
     d:'Los datos en pantalla no están actualizados. Comprueba que sigues conectado a su WiFi y que el equipo tiene corriente.'}] : []);
   el('edad').innerText = viejo ? 'Datos de hace ' + s + ' s' : '';
   document.body.className = viejo ? 'caducado' : '';
+}
+// ---- Asistente del anemometro ----
+// Cuenta la placa; aqui se restan dos lecturas de /datos. Si se pierde la WiFi
+// a mitad de una medida no se pierden pulsos. >>>0: los contadores desbordan.
+var an = {paso:'', ult:null, ini:null, modo:'', ppv:0, medidas:[], hz:0, k:0, de:'metodo'};
+function anemMsg(t){ el('asMsg').innerText = t || ''; }
+function anemNum(x, dec){ return x.toLocaleString('es', {maximumFractionDigits:dec}); }
+function anemPaso(p){
+  an.paso = p; an.modo = ''; an.ini = null;
+  document.querySelectorAll('[data-paso]').forEach(e=>{ e.hidden = e.dataset.paso !== p; });
+  el('asAtras').hidden = p === 'giro' || p === 'hecho';
+  el('asCerrar').innerText = p === 'hecho' ? 'Cerrar' : 'Cancelar';
+  el('asEmpezar').hidden = false; el('asGirado').hidden = true;
+  el('asMedir').disabled = false; el('asRef').hidden = true;
+  anemMsg(p === 'metodo' ? 'Detectado: ' + an.ppv + (an.ppv === 1 ? ' pulso' : ' pulsos') + ' por vuelta.' : '');
+  if (p === 'ref') anemLista();
+}
+function anemAbrir(){
+  an.medidas = []; an.ppv = 0;
+  el('asist').hidden = false;
+  anemPaso('giro');
+  el('asT').focus();
+}
+function anemCerrar(){ an.paso = ''; an.modo = ''; el('asist').hidden = true; }
+function anemAtras(){ anemPaso(an.paso === 'fin' ? an.de : an.paso === 'metodo' ? 'giro' : 'metodo'); }
+function anemDato(d){
+  var a = {p:d.anemP, t:d.anemT, max:d.vientoMax};
+  an.ult = a;
+  if (!an.paso || !an.modo) return;
+  if (!an.ini) {
+    an.ini = a;
+    if (an.modo === 'giro') { el('asGirado').hidden = false; anemMsg('👉 Ahora: dale 10 vueltas.'); }
+    return;
+  }
+  var dt = (a.t - an.ini.t) >>> 0, n = (a.p - an.ini.p) >>> 0;
+  if (dt > 900000) {
+    anemPaso(an.paso);
+    anemMsg('⛔ La medida ha tardado demasiado o el equipo se ha reiniciado. Repítela.');
+    return;
+  }
+  if (an.modo === 'giro') anemMsg('👉 Ahora: dale 10 vueltas. Pulsos contados: ' + n);
+  // La cuenta se cierra cada segundo: se espera a una posterior al boton
+  else if (an.modo === 'girofin') { if (((a.t - an.corte) >>> 0) >= 1000) anemGiroFin(n); }
+  else if (an.modo === 'medir') {
+    if (dt < 30000) { anemMsg('Midiendo… quedan ' + Math.ceil((30000 - dt) / 1000) + ' s. Pulsos: ' + n); return; }
+    an.modo = ''; an.hz = n * 1000 / dt;
+    el('asMedir').disabled = false;
+    if (an.hz < 1) { anemMsg('⛔ Casi no ha girado. Espera a que haya más viento y repite la medida.'); return; }
+    el('asRef').hidden = false; el('asRefV').value = '';
+    anemMsg('Medido: ' + anemNum(an.hz, 1) + ' pulsos por segundo. Escribe la media del otro anemómetro.');
+    el('asRefV').focus();
+  }
+}
+function anemGiro(){
+  an.modo = 'giro'; an.ini = null;
+  el('asEmpezar').hidden = true;
+  anemMsg('Espera un momento, sin girarlo…');
+}
+function anemGirado(){
+  an.modo = 'girofin'; an.corte = an.ult.t;
+  el('asGirado').hidden = true;
+  anemMsg('Contando… no lo muevas.');
+}
+function anemGiroFin(n){
+  var v = n / 10, entero = Math.round(v);
+  anemPaso('giro');
+  if (n === 0) anemMsg('⛔ No ha llegado ningún pulso. Revisa el cable del anemómetro (GPIO 2 y GND) y repite.');
+  else if (entero < 1 || Math.abs(n - entero * 10) > Math.max(1, n * 0.03))
+    anemMsg('⛔ Han llegado ' + n + ' pulsos, que no cuadran con 10 vueltas. Repite más despacio y contando bien. Si siempre pasa, revisa el cable.');
+  else { an.ppv = entero; anemPaso('metodo'); }
+}
+function anemMedir(){
+  an.modo = 'medir'; an.ini = null;
+  el('asMedir').disabled = true; el('asRef').hidden = true;
+  anemMsg('Preparando…');
+}
+function anemAnotar(){
+  var v = parseFloat(el('asRefV').value) / parseFloat(el('asRefU').value);
+  if (!(v >= 1 && v <= 60)) { anemMsg('⛔ Escribe la velocidad media, entre 1 y 60 m/s (de 3,6 a 216 km/h).'); return; }
+  an.medidas.push({hz:an.hz, v:v});
+  el('asRef').hidden = true; anemMsg(''); anemLista();
+}
+function anemLista(){
+  el('asLista').innerText = an.medidas.map((m, i)=>'Medida ' + (i + 1) + ': ' + anemNum(m.v, 1) + ' m/s con ' + anemNum(m.hz, 1) + ' pulsos/s').join('\n');
+  el('asRefFin').hidden = !an.medidas.length;
+}
+function anemRefFin(){
+  // Recta por el origen: sin pulsos, sin viento. Pesa mas el viento fuerte.
+  var a = 0, b = 0, ks = an.medidas.map(m=>m.v / m.hz), nota = '';
+  an.medidas.forEach(m=>{ a += m.v * m.hz; b += m.hz * m.hz; });
+  if (Math.max(...ks) / Math.min(...ks) > 1.25) nota = '⚠️ Las medidas no coinciden entre sí. Mejor vuelve atrás y repítelas.';
+  else if (ks.length === 1) nota = 'Con una sola medida el resultado es menos fiable.';
+  anemFin(a / b, nota);
+}
+function anemBorrar(){ an.medidas = []; anemLista(); anemMsg(''); }
+function anemFab(){
+  var n = parseFloat(el('asFabN').value), v = parseFloat(el('asFabV').value) / parseFloat(el('asFabU').value);
+  if (!(n > 0 && v > 0)) { anemMsg('⛔ Rellena los dos números; deben ser mayores que 0.'); return; }
+  anemFin(v / (el('asFabT').value === 'v' ? n * an.ppv : n), '');
+}
+function anemMed(){
+  var r = parseFloat(el('asMed').value);
+  if (!(r >= 1 && r <= 50)) { anemMsg('⛔ Escribe una distancia entre 1 y 50 cm.'); return; }
+  // Las cazoletas van unas 3 veces mas despacio que el viento
+  anemFin(3 * 2 * Math.PI * r / 100 / an.ppv, 'Es un cálculo aproximado. Deja margen en «Viento máximo».');
+}
+function anemFin(k, nota){
+  var de = an.paso, antes = parseFloat(document.querySelector('[name=vMps]').value);
+  k = Math.round(k * 10000) / 10000;
+  if (!(k >= 0.001 && k <= 10)) { anemMsg('⛔ El resultado no es razonable (' + k + ' m/s por pulso). Revisa los datos.'); return; }
+  an.k = k;
+  anemPaso('fin'); an.de = de;
+  var t = 'Cada pulso por segundo son ' + anemNum(k, 4) + ' m/s (ahora ' + anemNum(antes, 4) + ').\n';
+  var c = k / antes;
+  if (Math.abs(c - 1) < 0.02) t += 'Ya estaba bien calibrado.';
+  else t += 'El viento marcará un ' + anemNum(Math.abs(c - 1) * 100, 0) + ' % ' + (c > 1 ? 'más' : 'menos') + ' que hasta ahora' +
+    (c < 1 ? ', así que las puertas se cerrarán con más viento que antes.' : ', así que las puertas se cerrarán antes.');
+  if (an.ult) t += '\nLas puertas se cierran a ' + an.ult.max + ' m/s (' + anemNum(an.ult.max * 3.6, 0) + ' km/h).';
+  if (c > 3 || c < 1 / 3) t += '\n⚠️ El cambio es muy grande. Repasa los datos antes de guardar.';
+  el('asRes').innerText = t + (nota ? '\n' + nota : '');
+}
+function anemGuardar(){
+  var b = el('asGuardar');
+  b.disabled = true; anemMsg('Guardando…');
+  orden('/config', new URLSearchParams({vMps:an.k.toFixed(4), vOff:'0'})).then(r=>{
+    b.disabled = false;
+    if (an.paso !== 'fin') return;
+    if (!r.ok) { anemMsg('⛔ ' + r.texto); return; }
+    // El formulario sigue abierto: que no vuelva a guardar los valores viejos
+    document.querySelector('[name=vMps]').value = an.k.toFixed(4);
+    document.querySelector('[name=vOff]').value = '0.00';
+    an.medidas = [];
+    anemPaso('hecho');
+  });
 }
 if (new URLSearchParams(location.search).has('guardado')) {
   mostrar('Configuración guardada.', true);
@@ -2261,6 +2466,9 @@ void handleDatos() {
   json += "\"avisoD\":\"" + avisoPuertasDetalle() + "\",";
   json += "\"rtcOK\":" + String(rtcOK ? "true" : "false") + ",";
   json += "\"vientoAlto\":" + String(vientoAlto ? "true" : "false") + ",";
+  // Total de pulsos y momento exacto de la cuenta: el asistente resta dos lecturas
+  json += "\"anemP\":" + String((int)pulsosVientoTotal) + ",";
+  json += "\"anemT\":" + String((int)ultimaMedicionVientoMs) + ",";
   json += "\"vientoMax\":" + String(umbralVientoPuertas) + ",";
   json += "\"vientoBaja\":" + String(umbralVientoPuertas - histeresisViento) + ",";
   json += "\"calibrando\":" + String(calibrando ? "true" : "false") + ",";
@@ -2389,7 +2597,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.21 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.23 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
