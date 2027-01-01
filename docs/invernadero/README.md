@@ -14,7 +14,7 @@ Estas prioridades reflejan el posible impacto y la facilidad con que se alcanza 
 
 ## Estado de las correcciones · v2.16
 
-Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Están probados en simulación y **pendientes de validar en el montaje real**. El resto del informe describe la v2.14 (commit `39c0890`) y sus números de línea corresponden a esa versión.
+Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Están probados en simulación y **pendientes de validar en el montaje real**. La v2.17 añade mensajes web que explican cada fallo y qué hacer, sin cambiar el control. El resto del informe describe la v2.14 (commit `39c0890`) y sus números de línea corresponden a esa versión.
 
 | Hallazgo | Comportamiento actual |
 |---|---|
