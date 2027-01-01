@@ -1,4 +1,4 @@
-"""Pruebas de regresión de los hallazgos 01-13 y de los mensajes web (firmware v2.17).
+"""Pruebas de regresión de los hallazgos 01-13 y de los mensajes web (firmware v2.22).
 Uso: python3 docs/invernadero/probar_invernadero.py [ruta/a/invernadero.ino]
 Requiere g++ con C++17. No se conecta a dispositivos ni utiliza la red.
 
@@ -88,7 +88,7 @@ struct Preferences {
 P = cambiar(P, "float readTemperature(){return 20;}", "float t=20; float readTemperature(){return t;}")
 P = cambiar(P, "float readHumidity(){return 50;}", "float h=50; float readHumidity(){return h;}")
 P = cambiar(P, "DateTime(uint32_t){}", "uint32_t seg=1790000000; DateTime(uint32_t s):seg(s){}\n    uint32_t unixtime() const {return seg;}")
-P = cambiar(P, "int year(){return 2026;}", "int anio=2026; int year() const {return anio;} int month() const {return 12;} int day() const {return 30;}")
+P = cambiar(P, "int year(){return 2026;}", "int anio=2026; int year() const {return anio;} int month() const {return 12;} static inline int dia=30; int day() const {return dia;}")
 for campo in ("hour(){return hora;}", "minute(){return 30;}", "second(){return 0;}"):
     P = cambiar(P, "int " + campo, "int " + campo.replace("()", "() const ", 1))
 # El reloj avanza con el tiempo simulado; la hora civil la fija cada caso.
@@ -124,10 +124,24 @@ int analogReadMilliVolts(int pin){
     <<" | puertas="<<estadoPuertasTxt()<<" pos="<<pos<<" valvula="<<estadoValvulaTxt() \
     <<" agua="<<agua<<"\n"; exit(1);} }while(0)
 
+// Tierra: el agua llega con retraso, se reparte poco a poco y se evapora.
+bool tierra=false; double humTierra=20, subeMin=2, retrasoMin=10, secaHora=0.5, enCamino=0; std::deque<double> tuberia;
+double regadoReal=0;             // min de agua
+void pasoTierra(){
+    regadoReal+=agua/6000;
+    static double lote=0; static int n=0;
+    lote+=agua*subeMin/6000;
+    if(++n<100) return;          // cada segundo
+    n=0; tuberia.push_back(lote); lote=0;
+    while(tuberia.size()>retrasoMin*60){ enCamino+=tuberia.front(); tuberia.pop_front(); }
+    double llega=enCamino/(retrasoMin*20+30); enCamino-=llega;
+    humTierra=std::clamp(humTierra+llega-secaHora/3600,0.0,100.0);
+    suelo=(int)(sueloDry-humTierra/100*(sueloDry-sueloWet))+rand()%21-10;
+}
 int ultimoSentido=0; uint32_t apagado=0; int arranquesAbrir=0; bool girando=false;
 double maxPos=0;
 void paso(){
-    ms+=10;
+    ms+=10; if(tierra) pasoTierra();
     RTC_DS3231::segundos+=0.01;
     pulsosPend+=(simViento?20:viento)/0.0875*0.01;
     pulsosAnemometro+=(int)pulsosPend; pulsosPend-=(int)pulsosPend;
@@ -327,28 +341,31 @@ int main(int argc,char** argv){
         rtc.fecha.hora=165; corre(30); COMPRUEBA(agua==0);
         corre(300); COMPRUEBA(agua==0);
     } else if(caso=="04_limite_de_tiempo"){
-        // El reloj simulado no sale de la franja: salta la seguridad a los 65 min
-        suelo=4095; rtc.fecha.hora=10; arrancar(); COMPRUEBA(limiteRiegoMin()==65);
-        COMPRUEBA(hasta([]{return agua==1;},60)); corre(64*60-20); COMPRUEBA(agua==1);
-        corre(120); COMPRUEBA(agua==0 && riegoBloqueado); corre(1500); COMPRUEBA(agua==0);
-        rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(40); COMPRUEBA(agua==1); // franja siguiente
-        onHora=22; offHora=2; COMPRUEBA(limiteRiegoMin()==245);
+        // El sensor no nota el agua: pulsos de prueba, bloqueo y nunca más del límite diario
+        suelo=4000; rtc.fecha.hora=10; arrancar(); double antes=0; tierra=false; int pulsos=0; bool abierta=false;
+        for(int i=0;i<5*360000;i++){ paso(); if(gpio[MOSFET_ABRIR]){ antes+=1/6000.0; if(!abierta) pulsos++; } abierta=gpio[MOSFET_ABRIR]; }
+        COMPRUEBA(pulsos==3 && antes>13.5 && antes<14.5 && riegoBloqueado && agua==0);
+        rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(40); COMPRUEBA(agua==1);  // franja siguiente: un intento
+        corre(70*60); COMPRUEBA(riegoBloqueado && agua==0);
+        rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(3*3600); COMPRUEBA(regadoHoySeg<=30*60);
+        riegoBloqueado=false; faseRiego=RIEGO_REPOSO; corre(3*3600); COMPRUEBA(restoHoySeg()==0 && agua==0 && !gpio[MOSFET_ABRIR]);
     } else if(caso=="04_abierta_a_mano"){
         rtc.fecha.hora=10; suelo=1200; arrancarCerradas(); corre(25); COMPRUEBA(config({{"tMan","10"}})==200); // horario, tierra mojada
         web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoManual);
         web("abrirValvula"); corre(5*60); web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); // pulsar renueva
-        suelo=4095; web("cerrarValvula"); corre(118); COMPRUEBA(agua==0);  // 120 s de espera
-        corre(40); COMPRUEBA(agua==1 && !riegoManual);                     // vuelve al automático
-        suelo=1200; corre(40); COMPRUEBA(agua==0);                         // que cierra por humedad
-        suelo=4095; corre(40); COMPRUEBA(agua==1); rtc.fecha.hora=15; corre(40); COMPRUEBA(agua==0); // y por horario
-        tiempoManualMin=90; web("abrirValvula"); corre(89*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoBloqueado);
+        suelo=4000; web("cerrarValvula"); corre(118); COMPRUEBA(agua==0 && overrideActivo(ovRiego));  // 120 s de espera
+        corre(17*60); COMPRUEBA(agua==0 && !overrideActivo(ovRiego));       // y a que se asiente el agua dada a mano
+        corre(150); COMPRUEBA(agua==1 && !riegoManual && faseRiego==RIEGO_PULSO); // vuelve al automático
+        web("abrirValvula"); corre(5*60); COMPRUEBA(agua==1 && gananciaRiego==0); // tomar el mando de un pulso en marcha
+        COMPRUEBA(regadoHoySeg<110); // solo cuenta lo que regó el automático
+        web("cerrarValvula"); corre(30); COMPRUEBA(agua==0);
+        tiempoManualMin=90; web("abrirValvula"); corre(89*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0);
     } else if(caso=="12_migra_versiones_1_y_2"){
         arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"tMan","7"},{"cAtas","7.5"}})==200);
-        maxRiegoMin=90; guardarConfig();
         string bueno=Preferences::cfg; size_t pos=offsetof(ConfigGuardada,decimales)-4;
         for(int v=1;v<=2;v++){ string viejo=bueno; viejo.erase(pos,4); memcpy(&viejo[0],&v,4); Preferences::cfg=viejo;
-            for(int i=0;i<2;i++){ umbralHumedad=tiempoManualMin=maxRiegoMin=1; corrienteAtasco=1; cargarConfig();
-                COMPRUEBA(umbralHumedad==55 && tiempoManualMin==30 && maxRiegoMin==(v==1?90:120) && corrienteAtasco==7.5f);
+            for(int i=0;i<2;i++){ umbralHumedad=tiempoManualMin=1; corrienteAtasco=1; cargarConfig();
+                COMPRUEBA(umbralHumedad==55 && tiempoManualMin==30 && corrienteAtasco==7.5f);
                 COMPRUEBA(Preferences::cfg.size()==bueno.size()); } }
     } else if(caso=="04_parar_y_recuperar"){
         arrancarCerradas(); corre(25); web("abrirValvula"); corre(6); web("detenerValvula");
@@ -386,12 +403,11 @@ int main(int argc,char** argv){
         suelo=4095; corre(2.5); COMPRUEBA(sueloFiable());        // una lectura suelta no cierra
         corre(40); COMPRUEBA(agua==0); corre(300); COMPRUEBA(agua==0);
         suelo=0; corre(60); COMPRUEBA(agua==0 && !sueloFiable());
-        suelo=3000; corre(60); COMPRUEBA(agua==1);
+        suelo=2900; corre(25*60); COMPRUEBA(regadoHoySeg>60);      // vuelve a regar tras la espera
     } else if(caso=="05_cierra_en_el_limite"){
         rtc.fecha.hora=10; suelo=4095; arrancar(); ESPERA(PT_CERRADAS,30);
-        COMPRUEBA(config({{"uHum","95"},{"hHum","5"}})==400);
-        COMPRUEBA(config({{"uHum","94"},{"hHum","5"}})==200);
-        COMPRUEBA(hasta([]{return agua==1;},60)); suelo=1200; corre(40); COMPRUEBA(agua==0);
+        COMPRUEBA(config({{"uHum","99"}})==400 && config({{"uHum","98"}})==200);
+        COMPRUEBA(hasta([]{return agua==1;},60)); suelo=1200; corre(110); COMPRUEBA(agua==0);
     } else if(caso=="05_calibracion_invalida"){
         arrancarCerradas();
         COMPRUEBA(config({{"sDry","2000"},{"sWet","2000"}})==400 && config({{"sDry","1000"},{"sWet","3000"}})==400);
@@ -412,7 +428,7 @@ int main(int argc,char** argv){
     } else if(caso=="06_reloj_parado"){
         rtc.fecha.hora=10; suelo=4095; arrancar(); COMPRUEBA(hasta([]{return agua==1;},60));
         rtc.parado=true; rtc.fecha=rtc.now(); corre(180); COMPRUEBA(agua==0 && !rtcAvanza);
-        rtc.base=rtc.segundos; rtc.parado=false; corre(180); COMPRUEBA(rtcAvanza && agua==1);
+        rtc.base=rtc.segundos; rtc.parado=false; corre(180); COMPRUEBA(rtcAvanza); corre(70*60); COMPRUEBA(riegosSinRespuesta==1 && regadoHoySeg>120);
     } else if(caso=="06_bus_i2c_caido"){
         rtc.fecha.hora=10; suelo=4095; arrancar(); COMPRUEBA(hasta([]{return agua==1;},60));
         Wire.caido=true; corre(40); COMPRUEBA(agua==0); COMPRUEBA(pide("/datos")==200);
@@ -539,6 +555,41 @@ int main(int argc,char** argv){
         web("abrirValvula"); corre(30); COMPRUEBA(agua==1 && estadoValvula==VALV_DETENIDA_ABIERTA && gpio[MOSFET_ABRIR] && !gpio[MOSFET_CERRAR]);
         corre(200); COMPRUEBA(agua==1); web("cerrarValvula"); corre(30);
         COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA); corre(300); COMPRUEBA(agua==0);
+    // ---------- 16 riego PID ----------
+    } else if(caso=="16_pid_mantiene_la_humedad"){
+        // Respuestas muy distintas, varios días de 8:00 a 12:00. Aprende desde cero.
+        int v=atoi(argv[3]); double g[]={0.5,2,6}, d[]={1,8,25}; subeMin=g[v%3]; retrasoMin=d[v/3]; secaHora=0.4; srand(v);
+        tierra=true; humTierra=30; suelo=3000; arrancarCerradas(); COMPRUEBA(config({{"onH","8"},{"offH","12"},{"maxD","240"}})==200);
+        for(int dia=1;dia<=5;dia++){
+            DateTime::dia=dia; rtc.fecha.hora=8; double mx=0, antes=regadoReal;
+            for(int i=0;i<4*360000;i++){ paso(); mx=max(mx,humTierra); }
+            std::cout<<"dia "<<dia<<" fin="<<humTierra<<" max="<<mx<<" min="<<regadoReal-antes<<" g="<<gananciaRiego<<" esp="<<esperaRiegoMs/60000<<" I="<<pidIntegral<<"\n";
+            COMPRUEBA(mx<46); if(dia>=2) COMPRUEBA(humTierra>36.5 && mx<43.5);
+            rtc.fecha.hora=15; corre(3600); humTierra-=secaHora*19; corre(600);  // resto del día
+        }
+        COMPRUEBA(gananciaRiego>subeMin*0.5 && gananciaRiego<subeMin*2);
+    } else if(caso=="16_pid_cambia_la_tierra"){
+        // Se cambia el sensor de sitio: la misma agua se nota 4 veces más o menos
+        tierra=true; humTierra=30; suelo=3000; subeMin=2; arrancarCerradas(); COMPRUEBA(config({{"onH","8"},{"offH","12"},{"maxD","240"}})==200);
+        rtc.fecha.hora=8; corre(4*3600); double mx=0; subeMin=atoi(argv[3])?8:0.5;
+        for(int dia=1;dia<=6;dia++){ DateTime::dia=dia; rtc.fecha.hora=15; corre(3600); humTierra-=10; corre(600); rtc.fecha.hora=8; mx=0; for(int i=0;i<4*360000;i++){ paso(); mx=max(mx,humTierra); }
+            std::cout<<"dia "<<dia<<" fin="<<humTierra<<" max="<<mx<<" g="<<gananciaRiego<<"\n"; COMPRUEBA(mx<60 && !riegoBloqueado); }
+        COMPRUEBA(humTierra>36.5 && mx<44);
+    } else if(caso=="16_limite_y_corte"){
+        // Varios cortes de luz el mismo día no dan más agua; al día siguiente hay cupo nuevo
+        tierra=true; humTierra=5; subeMin=0.3; suelo=3900; arrancarCerradas(); COMPRUEBA(limiteDiarioMin==30);
+        COMPRUEBA(config({{"onH","8"},{"offH","12"}})==200); rtc.fecha.hora=8;
+        for(int n=0;n<14;n++){ corre(1500); diaRiegoVisto=false; faseRiego=RIEGO_REPOSO; gananciaRiego=0; regadoHoySeg=0; arrancar(); }
+        corre(3*3600); COMPRUEBA(regadoReal>20 && regadoReal<31.5);
+        corre(3600); double tope=regadoReal; COMPRUEBA(pide("/datos")==200);
+        DateTime::dia=1; corre(3600); COMPRUEBA(regadoReal>tope);
+    } else if(caso=="16_conserva_configuracion"){
+        // Viene de la v2.20: el hueco sin uso vale 120 y pasa a ser el límite, una sola vez
+        arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"maxD","120"}})==200); Preferences::valores.erase("pidV");
+        cargarConfig(); COMPRUEBA(limiteDiarioMin==30 && umbralHumedad==55 && histeresisHumedad==5);
+        COMPRUEBA(config({{"maxD","45"}})==200); cargarConfig(); COMPRUEBA(limiteDiarioMin==45 && CONFIG_VERSION==3);
+        for(int g:{-5,999999999}) for(int t:{-1,0,999999999}){ Preferences::valores["pidG"]=g; Preferences::valores["pidT"]=t; Preferences::valores["pidSeg"]=t;
+            cargarConfig(); COMPRUEBA(gananciaRiego>=0 && gananciaRiego<=20 && esperaRiegoMs>=ESPERA_MIN_MS && esperaRiegoMs<=ESPERA_MAX_MS && regadoHoySeg>=0); }
     } else if(caso=="14_valvula_de_rele"){
         // Un tiempo de recorrido guardado de antes no retrasa el estado
         arrancarCerradas(); corre(25); duracionValvula=120; COMPRUEBA(guardarConfig());
@@ -557,7 +608,7 @@ BARRIDOS = {"01_parada_en_cada_fase": range(0, 200), "01_parada_en_referencia": 
             "03_inversion_a_medias": range(0, 45),
             "03_perdida_cerrando": range(0, 60), "03_perdida_cerrando_sin_calibrar": range(0, 130), "04_corte": range(0, 70),
             "08_plazo_con_cualquier_filtro": range(0, 11), "12_nvs_aleatoria": range(0, 20),
-            "12_pwm_averiado": range(0, 2)}
+            "12_pwm_averiado": range(0, 2), "16_pid_mantiene_la_humedad": range(0, 9), "16_pid_cambia_la_tierra": range(0, 2)}
 
 if __name__ == "__main__":
     if len(sys.argv) > 2:
@@ -588,5 +639,5 @@ if __name__ == "__main__":
             propios = [r for r in resultados if r[0] == caso and r[1] != 77]
             errores = [r[2] for r in propios if r[1]] + ([] if propios else ["ninguna variante aplicable"])
             fallos += bool(errores)
-            print(f"{'FALLO' if errores else 'ok':6}{caso:38}{len(propios):4} variantes" + "".join("\n       " + e for e in errores[:4]))
+            print(f"{'FALLO' if errores else 'ok':6}{caso:38}{len(propios):4} variantes" + "".join("\n       " + e for e in errores[:9]))
     sys.exit(f"{fallos} casos con fallos" if fallos else 0)
