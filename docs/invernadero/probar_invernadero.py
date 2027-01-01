@@ -558,6 +558,16 @@ int main(int argc,char** argv){
         corre(60); COMPRUEBA(estadoPuertas==PT_CERRADAS && pos==0 && !aperturaArranque && cierreTemporalEn==0);
     } else if(caso=="15_arranque_averiado"){
         obsAbrir=0.0; obsCerrar=0.5; pos=0.5; setup(); corre(200); COMPRUEBA(pos==0.5 && estadoPuertas==PT_ERROR);
+    } else if(caso=="17_calibrar_anemometro"){
+        // La cuenta que usa el asistente no pierde pulsos y cruza el desbordamiento de millis()
+        arrancar(); viento=7; corre(3); uint32_t p0=pulsosVientoTotal, t0=ultimaMedicionVientoMs; COMPRUEBA(t0>0xFF000000u);
+        ESPERA(PT_CERRADAS,30); corre(30); uint32_t dp=pulsosVientoTotal-p0, dt=ultimaMedicionVientoMs-t0;
+        COMPRUEBA(ultimaMedicionVientoMs<0xFF000000u && std::abs(dp*1000.0/dt-80)<0.5);
+        puertasPorHorario=true; guardarConfig(); int u=umbralVientoPuertas;
+        COMPRUEBA(config({{"vMps","0.1750"},{"vOff","0"}})==200); cargarConfig();
+        COMPRUEBA(mpsPorHz==0.175f && offsetMps==0 && puertasPorHorario && umbralVientoPuertas==u);
+        corre(40); COMPRUEBA(std::abs(vientoActual-14)<0.3);
+        COMPRUEBA(pide("/datos")==200 && server.cuerpo.find("\"anemP\":")!=string::npos);
     } else if(caso=="14_valvula_de_rele"){
         // Un tiempo de recorrido guardado de antes no retrasa el estado
         arrancarCerradas(); corre(25); duracionValvula=120; COMPRUEBA(guardarConfig());
