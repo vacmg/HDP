@@ -347,7 +347,7 @@ int main(int argc,char** argv){
         rtc.fecha.hora=10; suelo=4095; corre(30); COMPRUEBA(agua==0);
     } else if(caso=="04_corte_a"){
         // Primera vida: abre y se va la luz en un instante cualquiera del ciclo
-        arrancarCerradas(); corre(25); COMPRUEBA(Preferences::valores["estV2"]==0);
+        arrancarCerradas(); corre(25); COMPRUEBA(Preferences::valores["estV3"]==0);
         web("abrirValvula"); corre(atoi(argv[3])*0.7);
         if(atoi(argv[3])>35){ web("cerrarValvula"); corre((atoi(argv[3])-35)*0.7); }
         apagon();
@@ -461,12 +461,12 @@ int main(int argc,char** argv){
         arrancarCerradas(); COMPRUEBA(config({{"tRec","20"},{"mSeg","5"}})==200);
         for(int i=0;i<2;i++){ tiempoRecorrido=margenSeguridad=1; cargarConfig(); COMPRUEBA(tiempoRecorrido==20 && margenSeguridad==5); }
     } else if(caso=="12_migra_claves_antiguas"){
-        Preferences::valores={{"tRec",20},{"mSeg",5},{"uHum",55},{"pPHor",1},{"velP",9999},{"estV2",0}};
+        Preferences::valores={{"tRec",20},{"mSeg",5},{"uHum",55},{"pPHor",1},{"velP",9999},{"estV3",0}};
         Preferences::reales={{"cAtas",7.5f},{"vAmp",NAN}};
         for(int i=0;i<2;i++){ cargarConfig();
             COMPRUEBA(tiempoRecorrido==6 && margenSeguridad==3 && umbralHumedad==55 && puertasPorHorario);
             COMPRUEBA(velocidadPuertas==255 && corrienteAtasco==7.5f && voltsPorAmp==0.085f);
-            COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA); Preferences::valores={{"estV2",0}}; }
+            COMPRUEBA(estadoValvula==VALV_DETENIDA_CERRADA); Preferences::valores={{"estV3",0}}; }
     } else if(caso=="12_rechaza_invalidos"){
         arrancarCerradas(); auto cfg=Preferences::cfg;
         for(const char* v:{"","abc","12x","nan","inf","-1","121","2.5"}) COMPRUEBA(config({{"durV","30"},{"tRec",v}})==400);
