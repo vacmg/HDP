@@ -27,7 +27,7 @@ Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Est�
 | 07 | Corregido en la v2.15: toda inversión respeta 300 ms desde que se cortó el motor. |
 | 08 | El viento se mide cada segundo. Tres segundos seguidos sobre el máximo cierran con cualquier suavizado, y 100 es ahora realmente el más lento. Sin medida no se abre. |
 | 09 | La web corre en otra tarea y envía las respuestas sin retener el control. No se admite configuración con las puertas en movimiento. El panel muestra el mayor hueco entre controles con el motor en marcha. |
-| 10 | Usuario y clave en toda la web, claves en `credenciales.h` fuera del repositorio y una cabecera propia en las órdenes para rechazar las de otras páginas. |
+| 10 | Usuario y clave en toda la web, guardados en `credenciales.h` fuera del repositorio y una cabecera propia en las órdenes para rechazar las de otras páginas. |
 | 11 | La reapertura tras viento se olvida al enfriar o con una orden manual. |
 | 12 | Configuración validada completa y guardada en un solo bloque, con la anterior intacta si algo falla. 20 + 5 s se respeta. Sin PWM no hay movimiento. |
 | 13 | El panel marca los datos caducados y la falta de conexión, y muestra los valores filtrados y la última maniobra con su hora y causa. |
@@ -40,7 +40,7 @@ Los hallazgos **01–04 se corrigieron en la v2.15 y 05–13 en la v2.16**. Est�
 python3 docs/invernadero/probar_invernadero.py
 ```
 
-**Antes de compilar,** copiar `invernadero/credenciales.ejemplo.h` como `credenciales.h` y poner claves nuevas. La clave WiFi anterior quedó en el historial del repositorio y no debe reutilizarse. Al cargar la v2.16 habrá que reconectar los dispositivos.
+**Antes de compilar,** copiar `invernadero/credenciales.ejemplo.h` como `credenciales.h` y poner una clave web. La red y la clave WiFi siguen en `invernadero.ino` y no cambian. Como esa clave es visible en el repositorio, conviene sustituirla.
 
 **Primera puesta en marcha, con el recorrido despejado y el agua vigilada:**
 

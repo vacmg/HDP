@@ -9,7 +9,7 @@
 //     Las respuestas salen en la pagina, sin ventanas emergentes.
 //
 //   CAMBIOS v2.16 (hallazgos 05-13 de docs/invernadero/README.md):
-//   - Claves en credenciales.h (ver credenciales.ejemplo.h). Toda la web pide
+//   - Usuario y clave web en credenciales.h (ver credenciales.ejemplo.h). Toda la web pide
 //     usuario y clave, y las ordenes exigen ademas la cabecera X-Invernadero.
 //   - La web corre en su propia tarea: una conexion lenta no retrasa el control.
 //   - Riego: no abre sin una lectura de suelo valida y reciente.
@@ -102,7 +102,7 @@
 #include <string.h>
 
 #if !__has_include("credenciales.h")
-#error "Falta credenciales.h: copia credenciales.ejemplo.h con ese nombre y pon tus claves"
+#error "Falta credenciales.h: copia credenciales.ejemplo.h con ese nombre y pon tu clave web"
 #endif
 #include "credenciales.h"
 
@@ -130,6 +130,10 @@ const int PIN_SCL = 17;
 
 const int PWM_FREQ = 20000;
 const int PWM_RES  = 8;
+
+// Red WiFi (punto de acceso)
+constexpr const char* AP_SSID  = "InvernaderoESP";
+constexpr const char* AP_PASS  = "CambiaMe_2026";   // minimo 8 caracteres
 
 #define SHT31_ADDR 0x44   // cambia a 0x45 si tu modulo tiene el pin ADDR a VCC
 Adafruit_SHT31 sht31 = Adafruit_SHT31();
@@ -364,11 +368,10 @@ constexpr size_t largoTexto(const char* t) { return *t ? 1 + largoTexto(t + 1) :
 constexpr bool mismoTexto(const char* a, const char* b) {
   return *a == *b && (*a == 0 || mismoTexto(a + 1, b + 1));
 }
-static_assert(largoTexto(CLAVE_WIFI) >= 12 && largoTexto(CLAVE_WIFI) <= 63, "CLAVE_WIFI: de 12 a 63 caracteres");
 static_assert(largoTexto(CLAVE_WEB) >= 12, "CLAVE_WEB: minimo 12 caracteres");
-static_assert(!mismoTexto(CLAVE_WIFI, CLAVE_WEB), "CLAVE_WIFI y CLAVE_WEB deben ser distintas");
-static_assert(!mismoTexto(CLAVE_WIFI, "cambia-esta-clave-wifi") && !mismoTexto(CLAVE_WEB, "cambia-esta-clave-web"),
-              "Cambia las claves de ejemplo de credenciales.h");
+static_assert(!mismoTexto(AP_PASS, CLAVE_WEB), "La clave WiFi y CLAVE_WEB deben ser distintas");
+static_assert(!mismoTexto(CLAVE_WEB, "cambia-esta-clave-web"),
+              "Cambia la clave de ejemplo de credenciales.h");
 
 void IRAM_ATTR isrAnemometro() {
   unsigned long ahoraUs = micros();
@@ -2351,7 +2354,7 @@ void setup() {
   // automatico (autohoming) para recuperar la referencia.
   estadoPuertas = PT_ERROR;
 
-  WiFi.softAP(NOMBRE_WIFI, CLAVE_WIFI);
+  WiFi.softAP(AP_SSID, AP_PASS);
   Serial.print("AP IP: ");
   Serial.println(WiFi.softAPIP());
 
