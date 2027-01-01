@@ -319,31 +319,34 @@ int main(int argc,char** argv){
     } else if(caso=="04_sin_reloj"){
         arrancarCerradas(); corre(25); rtcOK=false;
         web("abrirValvula"); corre(30); COMPRUEBA(agua==1);
-        corre(600); COMPRUEBA(agua==1);  // abierta a mano: hasta que se cierre
-        web("cerrarValvula"); corre(30); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
+        corre(28*60); COMPRUEBA(agua==1); corre(120);  // 30 min de fábrica
+        COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
     } else if(caso=="04_reloj_perdido_regando"){
         rtc.fecha.hora=10; arrancar(); COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)==false);
         suelo=4095; COMPRUEBA(hasta([]{return estadoValvula==VALV_DETENIDA_ABIERTA;},60)); COMPRUEBA(agua==1);
         rtc.fecha.hora=165; corre(30); COMPRUEBA(agua==0);
         corre(300); COMPRUEBA(agua==0);
-    } else if(caso=="04_tiempo_de_riego"){
-        suelo=4095; rtc.fecha.hora=10; arrancar(); ESPERA(PT_CERRADAS,30); COMPRUEBA(config({{"tRieg","10"}})==200);
-        COMPRUEBA(hasta([]{return agua==1;},60)); suelo=1200; corre(9*60); COMPRUEBA(agua==1); // no corta por humedad
-        suelo=4095; corre(90); COMPRUEBA(agua==0 && riegoTerminado()); corre(1800); COMPRUEBA(agua==0); // una vez por franja
-        rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(40); COMPRUEBA(agua==1);      // franja siguiente
-        rtc.fecha.hora=15; corre(40); COMPRUEBA(agua==0);                                    // fin de franja
-        suelo=1200; corre(10); rtc.fecha.hora=10; corre(120); COMPRUEBA(agua==0);            // tierra mojada: no riega
+    } else if(caso=="04_limite_de_tiempo"){
+        suelo=4095; rtc.fecha.hora=10; maxRiegoMin=120; arrancar();
+        COMPRUEBA(hasta([]{return agua==1;},60)); corre(120*60-60); COMPRUEBA(agua==1);
+        corre(120); COMPRUEBA(agua==0 && riegoBloqueado); corre(1500); COMPRUEBA(agua==0);
+        rtc.fecha.hora=15; corre(10); rtc.fecha.hora=10; corre(40); COMPRUEBA(agua==1); // franja siguiente
     } else if(caso=="04_abierta_a_mano"){
-        suelo=4095; arrancarCerradas(); corre(25); web("abrirValvula"); corre(5*3600); COMPRUEBA(agua==1 && regadoMs==0);
-        rtc.fecha.hora=10; corre(1200); COMPRUEBA(agua==1 && regadoMs==0); // ni al cruzar el horario
-        web("cerrarValvula"); corre(130); COMPRUEBA(agua==0);              // espera 120 s tras los 20 de cierre
-        corre(40); COMPRUEBA(agua==1 && !riegoManual);                     // y vuelve al automático
-        web("abrirValvula"); corre(1800); COMPRUEBA(agua==1);              // tomar el mando de un riego en marcha
-        web("cerrarValvula"); corre(30); COMPRUEBA(agua==0);
-    } else if(caso=="12_migra_limite_a_tiempo"){
-        arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"tRieg","120"}})==200);
-        int32_t uno=1; memcpy(&Preferences::cfg[0],&uno,4);
-        for(int i=0;i<2;i++){ tiempoRiegoMin=umbralHumedad=1; cargarConfig(); COMPRUEBA(tiempoRiegoMin==15 && umbralHumedad==55); }
+        rtc.fecha.hora=10; suelo=1200; arrancarCerradas(); corre(25); COMPRUEBA(config({{"tMan","10"}})==200); // horario, tierra mojada
+        web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoManual);
+        web("abrirValvula"); corre(5*60); web("abrirValvula"); corre(9*60); COMPRUEBA(agua==1); // pulsar renueva
+        suelo=4095; web("cerrarValvula"); corre(135); COMPRUEBA(agua==0);  // 20 s de cierre + 120 de espera
+        corre(40); COMPRUEBA(agua==1 && !riegoManual);                     // vuelve al automático
+        suelo=1200; corre(40); COMPRUEBA(agua==0);                         // que cierra por humedad
+        suelo=4095; corre(40); COMPRUEBA(agua==1); rtc.fecha.hora=15; corre(40); COMPRUEBA(agua==0); // y por horario
+        maxRiegoMin=5; tiempoManualMin=20; web("abrirValvula"); corre(19*60); COMPRUEBA(agua==1); corre(90); COMPRUEBA(agua==0 && !riegoBloqueado);
+    } else if(caso=="12_migra_versiones_1_y_2"){
+        arrancarCerradas(); COMPRUEBA(config({{"uHum","55"},{"maxR","90"},{"tMan","7"},{"cAtas","7.5"}})==200);
+        string bueno=Preferences::cfg; size_t pos=offsetof(ConfigGuardada,decimales)-4;
+        for(int v=1;v<=2;v++){ string viejo=bueno; viejo.erase(pos,4); memcpy(&viejo[0],&v,4); Preferences::cfg=viejo;
+            for(int i=0;i<2;i++){ umbralHumedad=tiempoManualMin=maxRiegoMin=1; corrienteAtasco=1; cargarConfig();
+                COMPRUEBA(umbralHumedad==55 && tiempoManualMin==30 && maxRiegoMin==(v==1?90:120) && corrienteAtasco==7.5f);
+                COMPRUEBA(Preferences::cfg.size()==bueno.size()); } }
     } else if(caso=="04_parar_y_recuperar"){
         arrancarCerradas(); corre(25); web("abrirValvula"); corre(6); web("detenerValvula");
         double q=agua; COMPRUEBA(q>0.2 && q<1); corre(25); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
@@ -389,7 +392,7 @@ int main(int argc,char** argv){
         rtc.fecha.hora=10; suelo=4095; arrancar(); ESPERA(PT_CERRADAS,30);
         COMPRUEBA(config({{"uHum","95"},{"hHum","5"}})==400);
         COMPRUEBA(config({{"uHum","94"},{"hHum","5"}})==200);
-        COMPRUEBA(hasta([]{return agua==1;},60)); suelo=1200; corre(16*60); COMPRUEBA(agua==0);
+        COMPRUEBA(hasta([]{return agua==1;},60)); suelo=1200; corre(40); COMPRUEBA(agua==0);
     } else if(caso=="05_calibracion_invalida"){
         arrancarCerradas();
         COMPRUEBA(config({{"sDry","2000"},{"sWet","2000"}})==400 && config({{"sDry","1000"},{"sWet","3000"}})==400);
