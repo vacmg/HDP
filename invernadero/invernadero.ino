@@ -1,11 +1,11 @@
 // ============================================================
-//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.25 S3)
+//   SISTEMA DE CONTROL DE INVERNADERO - ESP32-S3  (v2.26 S3)
 //   Riego + Puertas + Sensores + Corriente + Pulsadores + Web
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
 //
-//   CAMBIOS v2.25:
-//   - Con viento fuerte las puertas se cierran y se dan por cerradas. Ya no
-//     queda una comprobacion pendiente hasta que amaine.
+//   CAMBIOS v2.26:
+//   - La comprobacion del cierre (abrir un poco y volver a cerrar) se hace
+//     siempre igual, tambien con viento fuerte.
 //
 //   CAMBIOS v2.24:
 //   - La web muestra y pide el viento en km/h. Por dentro se sigue midiendo
@@ -1113,16 +1113,9 @@ void puertasFinalizar(bool abiertas, unsigned long duracion) {
   Serial.printf("[PUERTAS] posicion estimada, recorrido %.1f s\n", duracion / 1000.0f);
 }
 
-// Cierre dudoso: se comprueba abriendo un poco. Con viento fuerte no se abre:
-// se mantiene la orden de cerrar todo el tiempo maximo y se da por cerrada.
-void puertasComprobarCierre(unsigned long transcurrido, unsigned long tiempoMax) {
-  if (!vientoInicializado || vientoAlto) {
-    if (transcurrido >= tiempoMax) {
-      desdeExtremo = false;
-      puertasFinalizar(false, transcurrido);
-    }
-    return;
-  }
+// Cierre dudoso: se comprueba abriendo un poco y volviendo a cerrar. Es igual
+// con viento fuerte: dura unos 2 s y termina cerrando.
+void puertasComprobarCierre() {
   Serial.println("[REF] cierre sin verificar: se comprueba con una apertura breve");
   desdeExtremo = false;
   refFase = REF_SONDEO;
@@ -1224,7 +1217,7 @@ void actualizarPuertas() {
       if (refFase == REF_CONFIRMANDO) {
         if (duracion < esperadoMs * 3 / 4) { puertasFallo(CAUSA_AMBIGUA); return; }
       } else if (refFase == REF_CERRANDO || dudoso) {
-        puertasComprobarCierre(transcurrido, tiempoMax);
+        puertasComprobarCierre();
         return;
       }
       // Se mantiene la orden hasta completar el tiempo previsto: en el extremo
@@ -1244,7 +1237,7 @@ void actualizarPuertas() {
       // Puede estar ya en el extremo o no haber motor/sensor: cero amperios
       // no prueba nada por si solo, asi que el cierre se comprueba.
       if (abriendo || refFase == REF_CONFIRMANDO) puertasFallo(CAUSA_SIN_CONSUMO);
-      else puertasComprobarCierre(transcurrido, tiempoMax);
+      else puertasComprobarCierre();
       return;
     }
     if (refFase == REF_SONDEO) {
@@ -1301,12 +1294,8 @@ void aplicarProteccionViento() {
   // Se llama en cada vuelta del loop para que una lectura nueva de viento
   // no espere al intervalo periodico de automatismos de puertas.
   if (!vientoAlto) return;
-  if (refFase == REF_SONDEO) {
-    refFase = REF_CERRANDO;       // se deshace y se da por cerrada
-    puertasProgramar(false);
-    return;
-  }
-  // El retroceso tras un atasco termina primero: libera lo que obstruye
+  // La comprobacion del cierre ya acaba cerrando, y el retroceso tras un
+  // atasco termina primero: libera lo que obstruye
   if (buscandoReferencia() || retrocediendo) return;
   if (estadoPuertas != PT_ERROR && puertasAbiertasOAbriendo()) {
     Serial.println("[SEGURIDAD] viento fuerte: orden inmediata de cierre");
@@ -2645,7 +2634,7 @@ void setup() {
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
   if (cerrojo == NULL) ESP.restart();
-  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.25 ===");
+  Serial.println("\n\n=== INVERNADERO ESP32-S3 v2.26 ===");
 
   // Watchdog: reinicia si el loop se bloquea mas de 5 s
   esp_task_wdt_config_t wdtCfg = {
