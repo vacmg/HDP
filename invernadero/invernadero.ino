@@ -1638,7 +1638,7 @@ input[type=number]{width:80px}
 <button class="btn-red" onclick="cmd('cerrarPuertas')">🔽 Cerrar puertas</button>
 <button onclick="cmd('detenerPuertas')">⏸️ Parar puertas</button>
 <br><br>
-<button style="background:#ff9800" onclick="post('/calibrar')">📈 Calibrar corriente (ver monitor serie)</button>
+<button style="background:#ff9800" onclick="post('/calibrar')">📈 Calibrar puertas</button>
 <div class="row" id="calib"></div>
 </div>
 
