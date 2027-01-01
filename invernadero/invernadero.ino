@@ -4,8 +4,8 @@
 //   Compatible con ESP32 core 3.x (Arduino IDE 2.x)
 //
 //   CAMBIOS v2.17:
-//   - Valvula: se mantiene alimentada mientras deba estar cerrada, porque la
-//     instalada se abre sola sin corriente. Al arrancar se cierra siempre.
+//   - Valvula de rele: la senal se mantiene en abierta y en cerrada, desde el
+//     primer instante. Al arrancar se cierra siempre.
 //   - Valvula: pines de abrir y cerrar intercambiados, segun el cableado real.
 //     El estado guardado antes no se usa: el primer arranque cierra.
 //   - Mensajes de la web: cada fallo de puertas explica el motivo y que hacer.
@@ -112,10 +112,11 @@
 // Segun el cableado real: hasta la v2.17 inicial estaban al reves (8 abrir, 9 cerrar)
 const int MOSFET_ABRIR  = 9;
 const int MOSFET_CERRAR = 8;
-// La valvula instalada se abre sola al quedarse sin corriente: hay que
-// alimentarla todo el tiempo que deba estar cerrada. Poner false solo si se
-// cambia por una que conserve la posicion. OJO: sin luz queda ABIERTA.
-const bool VALV_MANTENER_CERRADA = true;
+// La valvula va con un rele y no conserva la posicion: la senal se mantiene
+// todo el tiempo. Comprobado en el montaje: GPIO 8 a 1 corta el agua y a 0 la
+// abre (rele que se excita con 0). Cada pin es el contrario del otro.
+// Poner false solo con una valvula motorizada que conserve la posicion.
+const bool VALV_MANTENER_SENAL = true;
 
 const int BTS_RPWM = 10;
 const int BTS_LPWM = 11;
@@ -697,7 +698,8 @@ bool solicitarAbrirValvula() {
 void solicitarCerrarValvula() {
   if (valvulaCerrando() || estadoValvula == VALV_DETENIDA_CERRADA) return;
   digitalWrite(MOSFET_ABRIR, LOW);
-  digitalWrite(MOSFET_CERRAR, LOW);
+  // Si ya estaba cerrada no se suelta la senal: abriria un instante
+  if (!VALV_MANTENER_SENAL) digitalWrite(MOSFET_CERRAR, LOW);
   guardarEstadoValvula(VALV_NVS_DESCONOCIDA);   // aunque falle, cerrar es prioritario
   estadoValvula = VALV_PAUSA_ANTES_CERRAR;
   inicioMovValvula = millis();
@@ -711,8 +713,11 @@ void forzarCierreValvula() {
 
 // Detiene el motor de la valvula. NO corta el agua.
 void solicitarDetenerValvula() {
-  // Cerrada y alimentada: quitar la corriente la abriria
-  if (VALV_MANTENER_CERRADA && estadoValvula == VALV_DETENIDA_CERRADA) return;
+  // Con rele no hay motor que parar, y soltar la senal abriria el agua: se cierra
+  if (VALV_MANTENER_SENAL) {
+    solicitarCerrarValvula();
+    return;
+  }
   bool enMarcha = estadoValvula == VALV_ABRIENDO || estadoValvula == VALV_PAUSA_ANTES_ABRIR ||
                   valvulaCerrando();
   digitalWrite(MOSFET_ABRIR, LOW);
@@ -750,14 +755,14 @@ void actualizarValvula() {
   switch (estadoValvula) {
     case VALV_ABRIENDO:
       if (t >= duracionMovValvulaMs) {
-        digitalWrite(MOSFET_ABRIR, LOW);
+        if (!VALV_MANTENER_SENAL) digitalWrite(MOSFET_ABRIR, LOW);
         estadoValvula = VALV_DETENIDA_ABIERTA;
         guardarEstadoValvula(VALV_NVS_ABIERTA);
       }
       break;
     case VALV_CERRANDO:
       if (t >= duracionMovValvulaMs) {
-        if (!VALV_MANTENER_CERRADA) digitalWrite(MOSFET_CERRAR, LOW);
+        if (!VALV_MANTENER_SENAL) digitalWrite(MOSFET_CERRAR, LOW);
         estadoValvula = VALV_DETENIDA_CERRADA;
         guardarEstadoValvula(VALV_NVS_CERRADA);
       }
@@ -1647,7 +1652,6 @@ input[type=number]{width:80px}
 <h2>🎛️ Control manual <small>(el riego y las puertas se pausan %MOVER% s tras cada orden sobre cada uno; el viento sigue protegiendo)</small></h2>
 <button onclick="cmd('abrirValvula')">💧 Abrir válvula</button>
 <button class="btn-red" onclick="cmd('cerrarValvula')">💧 Cerrar válvula</button>
-<button onclick="cmd('detenerValvula')">⏸️ Parar motor de válvula (no corta el agua)</button>
 <br><br>
 <button onclick="cmd('abrirPuertas')">🔼 Abrir puertas</button>
 <button class="btn-red" onclick="cmd('cerrarPuertas')">🔽 Cerrar puertas</button>
@@ -2118,8 +2122,8 @@ String avisoPuertasDetalle() {
 // Confirmacion de una orden manual ya aceptada.
 String respuestaManual(const String &accion) {
   if (accion == "detenerPuertas") return "Puertas paradas.";
-  if (accion == "detenerValvula" && estadoValvula == VALV_DETENIDA_CERRADA)
-    return "La válvula está cerrada y se mantiene así.";
+  if (accion == "detenerValvula" && VALV_MANTENER_SENAL)
+    return estadoValvula == VALV_DETENIDA_CERRADA ? "La válvula ya está cerrada." : "Cerrando válvula...";
   if (accion == "detenerValvula") return "Motor de la válvula parado. Esto no corta el agua.";
   if (accion == "cerrarValvula")  return "Cerrando válvula...";
   if (accion == "abrirValvula")
@@ -2285,6 +2289,12 @@ void tareaWeb(void*) {
 //   SETUP
 // ============================================================
 void setup() {
+  // Lo primero: que no salga agua mientras arranca lo demas
+  pinMode(MOSFET_ABRIR, OUTPUT);
+  pinMode(MOSFET_CERRAR, OUTPUT);
+  digitalWrite(MOSFET_ABRIR, LOW);
+  digitalWrite(MOSFET_CERRAR, VALV_MANTENER_SENAL ? HIGH : LOW);   // cerrada desde el principio
+
   Serial.begin(115200);
   delay(500);
   cerrojo = xSemaphoreCreateMutex();
@@ -2305,11 +2315,6 @@ void setup() {
     Serial.printf("AVISO: loop sin vigilar por watchdog (err %d)\n", (int)wdtErr);
 
   Wire.begin(PIN_SDA, PIN_SCL);
-
-  pinMode(MOSFET_ABRIR, OUTPUT);
-  pinMode(MOSFET_CERRAR, OUTPUT);
-  digitalWrite(MOSFET_ABRIR, LOW);
-  digitalWrite(MOSFET_CERRAR, LOW);
 
   pinMode(BTS_REN, OUTPUT);
   pinMode(BTS_LEN, OUTPUT);
@@ -2353,9 +2358,8 @@ void setup() {
 
   cargarConfig();
   // Si la valvula no consta cerrada, se cierra sin esperar al RTC ni a la web.
-  // Si necesita corriente para seguir cerrada, tras un corte de luz esta abierta
-  // aunque constase cerrada.
-  if (VALV_MANTENER_CERRADA || estadoValvula != VALV_DETENIDA_CERRADA) {
+  // Si no conserva la posicion, lo guardado antes del corte no sirve.
+  if (VALV_MANTENER_SENAL || estadoValvula != VALV_DETENIDA_CERRADA) {
     Serial.println("Valvula: cerrando al arrancar");
     forzarCierreValvula();
   }

@@ -156,8 +156,8 @@ int web(const char* orden){ server.parametros={{"accion",orden}}; return pide("/
 int config(std::unordered_map<string,String> p){ server.parametros=p; return pide("/config"); }
 int calibrarWeb(){ return pide("/calibrar"); }
 bool motorPuertas(){ return pwm[BTS_RPWM]||pwm[BTS_LPWM]||gpio[BTS_REN]||gpio[BTS_LEN]; }
-// Cerrada sigue alimentada (VALV_MANTENER_CERRADA): eso no es un movimiento
-bool motorValvula(){ return gpio[MOSFET_ABRIR]||(gpio[MOSFET_CERRAR]&&estadoValvula!=VALV_DETENIDA_CERRADA); }
+// Parada conserva la señal (VALV_MANTENER_SENAL): eso no es un movimiento
+bool motorValvula(){ return estadoValvula!=VALV_DETENIDA_CERRADA&&estadoValvula!=VALV_DETENIDA_ABIERTA&&(gpio[MOSFET_ABRIR]||gpio[MOSFET_CERRAR]); }
 void arrancar(){ setup(); }
 void arrancarCerradas(){ arrancar(); COMPRUEBA(hasta([]{return estadoPuertas==PT_CERRADAS;},30)); COMPRUEBA(pos==0); }
 void calibrar(){ calibrarWeb(); COMPRUEBA(hasta([]{return !calibrando;},40)); COMPRUEBA(estadoPuertas==PT_CERRADAS&&pos==0&&recorridoCerrarMs>0); }
@@ -197,8 +197,8 @@ int main(int argc,char** argv){
         arrancarCerradas(); corre(25); calibrarWeb(); corre(2);
         COMPRUEBA(web("abrirPuertas")==409 && calibrando);
         COMPRUEBA(web("abrirValvula")==200); corre(5); COMPRUEBA(agua>0);
-        COMPRUEBA(web("detenerValvula")==200 && !motorValvula());
-        double q=agua; corre(3); COMPRUEBA(agua==q);
+        COMPRUEBA(web("detenerValvula")==200 && !gpio[MOSFET_ABRIR]);  // con relé, parar es cerrar
+        double q=agua; corre(3); COMPRUEBA(agua<q);
         COMPRUEBA(web("cerrarValvula")==200); corre(21);
         COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
         COMPRUEBA(!calibrando && estadoPuertas==PT_CERRADAS); // terminó por su cuenta
@@ -336,8 +336,7 @@ int main(int argc,char** argv){
         web("abrirValvula"); corre(330); COMPRUEBA(agua==0);
     } else if(caso=="04_parar_y_recuperar"){
         arrancarCerradas(); corre(25); web("abrirValvula"); corre(6); web("detenerValvula");
-        double q=agua; COMPRUEBA(q>0.2 && q<1); corre(100); COMPRUEBA(agua==q && estadoValvula==VALV_DETENIDA_INDEFINIDA);
-        corre(60); COMPRUEBA(agua==0);
+        double q=agua; COMPRUEBA(q>0.2 && q<1); corre(25); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
     } else if(caso=="04_duracion_editada_cerrando"){
         arrancarCerradas(); corre(25); web("abrirValvula"); corre(25); web("cerrarValvula"); corre(3);
         COMPRUEBA(config({{"durV","1"}})==200); corre(1);
@@ -521,11 +520,11 @@ int main(int argc,char** argv){
     } else if(caso=="14_valvula_con_muelle"){
         // Tras un corte consta cerrada, pero está abierta
         muelle=true; agua=1; Preferences::valores["estV3"]=0;
-        arrancarCerradas(); corre(25); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
+        arrancar(); COMPRUEBA(gpio[MOSFET_CERRAR] && !gpio[MOSFET_ABRIR]); ESPERA(PT_CERRADAS,30); corre(25); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
         for(int i=0;i<60000;i++){ paso(); COMPRUEBA(agua==0); }
         web("detenerValvula"); corre(30); COMPRUEBA(agua==0);
-        web("cerrarValvula"); corre(30); COMPRUEBA(agua<0.01 && estadoValvula==VALV_DETENIDA_CERRADA);
-        web("abrirValvula"); corre(30); COMPRUEBA(agua==1 && estadoValvula==VALV_DETENIDA_ABIERTA && !gpio[MOSFET_CERRAR]);
+        web("cerrarValvula"); corre(30); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA);
+        web("abrirValvula"); corre(30); COMPRUEBA(agua==1 && estadoValvula==VALV_DETENIDA_ABIERTA && gpio[MOSFET_ABRIR] && !gpio[MOSFET_CERRAR]);
         corre(200); COMPRUEBA(agua==0 && estadoValvula==VALV_DETENIDA_CERRADA); corre(300); COMPRUEBA(agua==0);
     } else if(caso=="14_valvula_lenta"){
         // Con 120 s de recorrido y 120 s de pausa manual tiene que verse abierta
