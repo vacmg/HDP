@@ -1,4 +1,4 @@
-"""Pruebas de regresión de los hallazgos 01-13 (firmware v2.16).
+"""Pruebas de regresión de los hallazgos 01-13 y de los mensajes web (firmware v2.17).
 Uso: python3 docs/invernadero/probar_invernadero.py [ruta/a/invernadero.ino]
 Requiere g++ con C++17. No se conecta a dispositivos ni utiliza la red.
 
@@ -504,6 +504,25 @@ int main(int argc,char** argv){
         COMPRUEBA(tiene("detenidas (PARADAS por orden)") && tiene("\"humOK\":true"));
         sht31.t=sht31.h=NAN; corre(40); pide("/datos"); COMPRUEBA(tiene("\"humOK\":false") && tiene("\"tempOK\":false"));
         web("cerrarPuertas"); ESPERA(PT_CERRADAS,30); pide("/datos"); COMPRUEBA(tiene("cerradas (orden web)"));
+    } else if(caso=="14_mensajes"){
+        // Los avisos viajan en un JSON sin escapar: el número de comillas lo delata
+        auto datos=[]{ server.parametros={}; COMPRUEBA(pide("/datos")==200); return server.cuerpo; };
+        auto comillas=[](const string& t){ return std::count(t.begin(),t.end(),'"'); };
+        auto tiene=[&](const char* t){ return datos().find(t)!=string::npos; };
+        arrancar(); corre(0.2); auto base=comillas(datos());
+        ESPERA(PT_ABRIENDO,30); COMPRUEBA(tiene("Comprobando la posición"));
+        ESPERA(PT_CERRADAS,30); COMPRUEBA(tiene("\"avisoT\":\"\""));
+        for(int c=CAUSA_NINGUNA;c<=CAUSA_PWM;c++){
+            puertasFallo((CausaPuertas)c);
+            COMPRUEBA(!avisoPuertasTitulo().empty() && tiene("ni siquiera para cerrar por viento"));
+            COMPRUEBA(comillas(server.cuerpo)==base && server.cuerpo.find('\\')==string::npos);
+        }
+        web("cerrarPuertas"); ESPERA(PT_CERRADAS,30);
+        obsAbrir=0.5; web("abrirPuertas"); COMPRUEBA(server.cuerpo=="Abriendo puertas...");
+        COMPRUEBA(hasta([]{return fallosAbrir>0;},10)); COMPRUEBA(tiene("Posible atasco al abrir"));
+        obsAbrir=9; web("detenerPuertas"); web("cerrarPuertas"); ESPERA(PT_CERRADAS,30); COMPRUEBA(!tiene("Posible atasco"));
+        calibrarWeb(); COMPRUEBA(calibrarWeb()==409); COMPRUEBA(hasta([]{return !calibrando;},40)); COMPRUEBA(tiene("Calibración completada"));
+        calibrarWeb(); web("detenerPuertas"); COMPRUEBA(tiene("Calibración cancelada"));
     } else return 2;
     std::cout<<std::flush;
 }
